@@ -38,8 +38,17 @@ if env.get("is_msvc", False):
     env.Append(CFLAGS=["/std:c17"])
 else:
     env.Append(CFLAGS=["-std=gnu17"])
-    # Match Box3D's deterministic-math build flag on GCC/Clang/MinGW.
-    env.Append(CFLAGS=["-ffp-contract=off"])
+
+# Strict floating point for every C and C++ file in the library (godot-cpp,
+# the wrapper and Box3D), matching Box3D's CMake, which sets it globally.
+# Clang contracts a*b+c into FMA by default in C++, and arm64 has FMA while
+# x86_64 (no -mfma) does not, so without this the two slices of a macOS
+# universal build round differently. MSVC's /fp:precise is its default; it is
+# spelled out so the intent is visible.
+if env.get("is_msvc", False):
+    env.Append(CCFLAGS=["/fp:precise"])
+else:
+    env.Append(CCFLAGS=["-ffp-contract=off"])
 
 # Box3D maps B3_CPU_WASM onto its SSE2 path (src/core.h), so simd.h reaches for
 # <emmintrin.h>, which Emscripten only provides with these flags. Upstream's own
