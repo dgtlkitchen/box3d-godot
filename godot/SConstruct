@@ -17,6 +17,19 @@ import os
 # engine API newer than 4.6 (it fails to compile if it tries).
 ARGUMENTS.setdefault("api_version", "4.6")
 
+# Optional: extra source directories compiled into this same library, so a game
+# can add its own native classes without patching this tree. Set
+# MBNB_EXTRA_SOURCES (an SCons argument or an environment variable) to one or
+# more directories separated by os.pathsep. Every *.c and *.cpp file directly in
+# each directory is compiled, and the directory is added to the include path.
+# The extra code provides its own GDExtension entry symbol and calls
+# initialize_box3d_module()/uninitialize_box3d_module() from register_types.h.
+# Unset (the default), nothing changes. Popped before godot-cpp reads ARGUMENTS
+# so it does not warn about an unknown variable.
+extra_source_dirs = [
+    d for d in ARGUMENTS.pop("MBNB_EXTRA_SOURCES", os.environ.get("MBNB_EXTRA_SOURCES", "")).split(os.pathsep) if d
+]
+
 # Build godot-cpp and inherit its fully configured environment. CCFLAGS
 # (shared by C and C++) carry the platform/arch/runtime settings, so the Box3D
 # C objects are compiled with the same MSVC runtime as godot-cpp and link
@@ -77,6 +90,23 @@ sources = Glob("src/*.cpp") + Glob("../src/*.c")
 #   cd demo && godot --headless --doctool ../ --gdextension-docs
 if env["target"] in ["editor", "template_debug"]:
     sources.append(env.GodotCPPDocData("src/gen/doc_data.gen.cpp", source=Glob("doc_classes/*.xml")))
+
+# MBNB_EXTRA_SOURCES (see the top of this file). The objects go under build/
+# (ignored), one folder per configuration, not next to the sources. They use
+# the same flags as everything else, strict floating point included.
+if extra_source_dirs:
+    extra_env = env.Clone()
+    for index, extra_dir in enumerate(extra_source_dirs):
+        extra_dir = os.path.abspath(extra_dir)
+        if not os.path.isdir(extra_dir):
+            print("MBNB_EXTRA_SOURCES: not a directory: " + extra_dir)
+            Exit(1)
+        extra_env.Append(CPPPATH=[extra_dir])
+        objdir = "build/extra_sources/{}/{}".format(env["suffix"].lstrip("."), index)
+        for name in sorted(os.listdir(extra_dir)):
+            if name.endswith((".c", ".cpp")):
+                obj = "{}/{}".format(objdir, os.path.splitext(name)[0])
+                sources += extra_env.SharedObject(target=obj, source=File(os.path.join(extra_dir, name)))
 
 libname = "libbox3d_godot"
 bindir = "demo/addons/box3d/bin"
