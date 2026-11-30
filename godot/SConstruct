@@ -78,7 +78,23 @@ if env["platform"] == "web":
         env.Append(CPPDEFINES=["BOX3D_NO_THREADS"])
 
 # C++ wrapper + Box3D core C sources.
-sources = Glob("src/*.cpp") + Glob("../src/*.c")
+box3d_c_sources = Glob("../src/*.c")
+
+# MSVC needs /arch:AVX2 for wide8.c, or it stops with "MSVC must compile this
+# file with /arch:AVX2". Upstream Box3D's CMake does the same: see
+# src/CMakeLists.txt, set_source_files_properties(wide8.c ... "/arch:AVX2"),
+# for MSVC on x64 only. clang-cl also sets is_msvc, so it is excluded here: it
+# takes the default wide8 build. wide8.c is compiled separately below with the
+# flags above plus /arch:AVX2. /fp:precise stays in CCFLAGS, so the FP guard
+# still sees it. Every other platform keeps the single Glob.
+wide8_avx2 = env.get("is_msvc", False) and not env.get("use_llvm", False) and env["arch"] == "x86_64"
+if wide8_avx2:
+    box3d_c_sources = [f for f in box3d_c_sources if f.name != "wide8.c"]
+
+sources = Glob("src/*.cpp") + box3d_c_sources
+
+if wide8_avx2:
+    sources += env.SharedObject(source=File("../src/wide8.c"), CCFLAGS=env["CCFLAGS"] + ["/arch:AVX2"])
 
 # In-editor class reference. Godot reads the docs for extension classes out of
 # the extension binary itself, so doc_classes/*.xml is compiled in -- for editor
