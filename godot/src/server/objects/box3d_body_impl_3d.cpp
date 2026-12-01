@@ -3,6 +3,7 @@
 
 #include "../misc/type_conversions.hpp"
 #include "box3d_physics_direct_body_state_3d.hpp"
+#include "box3d_user_data.h"
 
 #include <box3d/box3d.h>
 
@@ -48,7 +49,8 @@ b3BodyId Box3DBodyImpl3D::_create_body_id(b3WorldId p_world_id) {
 	def.angularDamping = omit_force_integration ? 0.0f : (float)angular_damping;
 	def.gravityScale = omit_force_integration ? 0.0f : (float)gravity_scale;
 	def.sleepThreshold = (float)sleep_threshold;
-	def.userData = this;
+	// Tagged: the world may be shared with the Box3D* nodes (box3d_user_data.h, WP-1025).
+	def.userData = box3d_server_user_data(static_cast<Box3DShapedObjectImpl3D*>(this));
 	def.enableSleep = sleep_enabled;
 	def.isAwake = true;
 	def.isBullet = ccd_enabled;
@@ -430,14 +432,18 @@ void Box3DBodyImpl3D::refresh_contacts() {
 
 		const b3BodyId body_a = b3Shape_GetBody(pair.shapeIdA);
 		const b3BodyId body_b = b3Shape_GetBody(pair.shapeIdB);
-		auto* object_a = static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(body_a));
+		auto* object_a = box3d_server_object<Box3DShapedObjectImpl3D>(b3Body_GetUserData(body_a));
 		const bool self_is_a = object_a == this;
 		const b3BodyId other_id = self_is_a ? body_b : body_a;
 		const b3ShapeId self_shape_id = self_is_a ? pair.shapeIdA : pair.shapeIdB;
 		const b3ShapeId other_shape_id = self_is_a ? pair.shapeIdB : pair.shapeIdA;
 
 		// Areas share the userData slot as a sibling class, so a static_cast would yield garbage.
-		auto* other_object = static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(other_id));
+		// A Box3D* node body in a shared world (WP-1025) is not a server object and is skipped.
+		auto* other_object = box3d_server_object<Box3DShapedObjectImpl3D>(b3Body_GetUserData(other_id));
+		if (other_object == nullptr) {
+			continue;
+		}
 		auto* other = dynamic_cast<Box3DBodyImpl3D*>(other_object);
 
 		const b3Vec3 other_center = b3Body_GetWorldCenter(other_id);

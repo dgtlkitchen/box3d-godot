@@ -569,7 +569,9 @@ void Box3DContactRules::install(Box3DWorld *p_world) {
 	// with NO null check when a fast body's shape has pre-solve events enabled,
 	// so a scene that enables the flag with no callback registered would
 	// dereference null during CCD.
-	b3World_SetCustomFilterCallback(world_id, &Box3DContactRules::solver_custom_filter, this);
+	// Through the world: in a world shared with the physics server, Box3D's single
+	// custom-filter slot is the server space's, which forwards node pairs here (WP-1025).
+	p_world->set_world_custom_filter(&Box3DContactRules::solver_custom_filter, this);
 	b3World_SetPreSolveCallback(world_id, &Box3DContactRules::solver_pre_solve, this);
 
 	const Box3DRuleSnapshot *snap = owned;
@@ -596,7 +598,7 @@ void Box3DContactRules::uninstall(Box3DWorld *p_world) {
 	}
 	if (p_world->is_world_alive()) {
 		b3WorldId world_id = p_world->get_world_id();
-		b3World_SetCustomFilterCallback(world_id, nullptr, nullptr);
+		p_world->set_world_custom_filter(nullptr, nullptr);
 		b3World_SetPreSolveCallback(world_id, nullptr, nullptr);
 		apply_mixing(world_id, false);
 	}

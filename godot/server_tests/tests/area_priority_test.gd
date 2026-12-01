@@ -1,5 +1,8 @@
 extends SceneTree
 
+# WP-1025: the server steps a fixed 1/120 s per physics tick and the project runs at
+# 120 ticks per second, so every frame count is twice its upstream value (same time).
+
 var failures: int = 0
 
 
@@ -33,7 +36,7 @@ func _test_priority() -> void:
 
 	var body: RigidBody3D = _make_body(Vector3.ZERO)
 
-	for frame in 60:
+	for frame in 120:
 		await physics_frame
 
 	_check(body.linear_velocity.y > 1.0, "the higher priority area wins")
@@ -43,7 +46,7 @@ func _test_priority() -> void:
 	outer.priority = 10
 	body.linear_velocity = Vector3.ZERO
 
-	for frame in 60:
+	for frame in 120:
 		await physics_frame
 
 	_check(
@@ -68,7 +71,7 @@ func _test_point_gravity_center() -> void:
 
 	var body: RigidBody3D = _make_body(Vector3(10, 0, 0))
 
-	for frame in 60:
+	for frame in 120:
 		await physics_frame
 
 	_check(body.linear_velocity.y > 1.0, "point gravity pulls toward the offset center")
@@ -87,7 +90,7 @@ func _test_gravity_direction_length() -> void:
 
 	var body: RigidBody3D = _make_body(Vector3.ZERO)
 
-	for frame in 30:
+	for frame in 60:
 		await physics_frame
 
 	# 2 * 5 = 10 m/s^2 upward over 0.5s is about 5 m/s, versus 2.5 if normalized.

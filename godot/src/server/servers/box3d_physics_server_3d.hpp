@@ -5,6 +5,10 @@
 #include <godot_cpp/classes/physics_direct_body_state3d.hpp>
 #include <godot_cpp/classes/physics_server3d_extension.hpp>
 #include <godot_cpp/classes/physics_server3d_rendering_server_handler.hpp>
+#include <godot_cpp/templates/local_vector.hpp>
+
+#include <cstdint>
+#include <map>
 
 using namespace godot;
 
@@ -22,6 +26,23 @@ class Box3DPhysicsServer3D final : public PhysicsServer3DExtension {
 
   public:
 	static Box3DPhysicsServer3D* get_singleton() { return singleton; }
+
+	// --- Step control per space (WP-1025 W5), bound for GDScript ---
+
+	// Holds or releases a space. A held space takes no automatic step; its copy-back to
+	// nodes (flush) and its queries keep working. Releasing it takes no catch-up step.
+	void space_set_step_held(const RID& p_space, bool p_held);
+
+	bool space_is_step_held(const RID& p_space) const;
+
+	// Steps the space p_ticks times by the fixed step, each step followed by that
+	// space's copy-back to nodes. Refused (returns 0, one error) while the server is
+	// stepping or flushing, i.e. from a body or area callback or a Box3DWorld signal.
+	// Returns the number of steps taken.
+	int64_t space_step_ticks(const RID& p_space, int64_t p_ticks);
+
+	// Steps the space has taken since it was created, automatic and manual.
+	int64_t space_get_step_count(const RID& p_space) const;
 
 	Box3DPhysicsServer3D();
 
@@ -276,10 +297,13 @@ class Box3DPhysicsServer3D final : public PhysicsServer3DExtension {
 	int32_t _get_process_info(PhysicsServer3D::ProcessInfo p_process_info) override;
 
   protected:
-	static void _bind_methods() {}
+	static void _bind_methods();
 
   private:
 	Box3DShapedObjectImpl3D* _get_shaped_object(const RID& p_rid) const;
+
+	// The active spaces' RIDs in RID order, for walks that run user callbacks.
+	LocalVector<RID> _active_space_rids() const;
 
 	// Godot passes a space RID to the area API to reach that space's default area.
 	RID _resolve_area_rid(const RID& p_rid) const;
@@ -295,8 +319,16 @@ class Box3DPhysicsServer3D final : public PhysicsServer3DExtension {
 	RID_PtrOwner<Box3DShapeImpl3D> shape_owner;
 	RID_PtrOwner<Box3DJointImpl3D> joint_owner;
 
-	HashSet<Box3DSpace3D*> active_spaces;
+	// Keyed by RID id, so spaces step, and exceptions are destroyed, in creation order
+	// (RID ids come from the engine's global counter), stated and independent of how
+	// a set erases (physics spec §6.1 rule 6).
+	std::map<uint64_t, Box3DSpace3D*> active_spaces;
 	// Narrows the reverse lookup when freeing a body, since exceptions are stored one-sided.
-	HashSet<Box3DBodyImpl3D*> bodies_with_exceptions;
+	std::map<uint64_t, Box3DBodyImpl3D*> bodies_with_exceptions;
 	bool active = true;
+	// physics/3d/run_on_separate_thread was on at start-up: the server refuses to step.
+	bool refuses_to_step = false;
+	// Above 0 inside _step(), _flush_queries() and space_step_ticks(): a manual step
+	// from there would be re-entrant.
+	int busy = 0;
 };

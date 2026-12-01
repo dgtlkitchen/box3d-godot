@@ -5,6 +5,7 @@
 #include "../joints/box3d_joint_impl_3d.hpp"
 #include "../joints/box3d_pin_joint_impl_3d.hpp"
 #include "../joints/box3d_slider_joint_impl_3d.hpp"
+#include "../misc/box3d_globals.hpp"
 #include "../misc/type_conversions.hpp"
 #include "../objects/box3d_area_impl_3d.hpp"
 #include "../objects/box3d_body_impl_3d.hpp"
@@ -55,7 +56,8 @@ void Box3DPhysicsServer3D::_clear_collision_exceptions(Box3DBodyImpl3D* p_body) 
 
 	// Exceptions are stored one-sided, so other bodies may still reference this one.
 	const RID rid = p_body->get_rid();
-	for (Box3DBodyImpl3D* other : bodies_with_exceptions) {
+	for (const auto& other_entry : bodies_with_exceptions) {
+		Box3DBodyImpl3D* other = other_entry.second;
 		if (other == p_body) {
 			continue;
 		}
@@ -65,7 +67,7 @@ void Box3DPhysicsServer3D::_clear_collision_exceptions(Box3DBodyImpl3D* p_body) 
 			other->get_collision_exceptions().remove(entry);
 		}
 	}
-	bodies_with_exceptions.erase(p_body);
+	bodies_with_exceptions.erase(p_body->get_rid().get_id());
 }
 
 RID Box3DPhysicsServer3D::_resolve_area_rid(const RID& p_rid) const {
@@ -205,9 +207,9 @@ void Box3DPhysicsServer3D::_space_set_active(const RID& p_space, bool p_active) 
 	ERR_FAIL_NULL(space);
 	space->set_active(p_active);
 	if (p_active) {
-		active_spaces.insert(space);
+		active_spaces[p_space.get_id()] = space;
 	} else {
-		active_spaces.erase(space);
+		active_spaces.erase(p_space.get_id());
 	}
 }
 
@@ -830,7 +832,7 @@ void Box3DPhysicsServer3D::_body_add_collision_exception(const RID& p_body, cons
 	// Godot records the exception on the requesting body only, matching GodotBody3D, even
 	// though the filter joint it backs stops collision in both directions.
 	body->get_collision_exceptions().insert(p_excepted_body, joint);
-	bodies_with_exceptions.insert(body);
+	bodies_with_exceptions[body->get_rid().get_id()] = body;
 
 	// Hidden height-map bodies are filtered by the space's custom filter, which only runs
 	// when a pair is created: rebuild them so an existing contact is dropped (WP-1024).
@@ -854,7 +856,7 @@ void Box3DPhysicsServer3D::_body_remove_collision_exception(const RID& p_body, c
 	memdelete(joint);
 
 	if (body->get_collision_exceptions().is_empty()) {
-		bodies_with_exceptions.erase(body);
+		bodies_with_exceptions.erase(body->get_rid().get_id());
 	}
 
 	// As in _body_add_collision_exception: re-pair the hidden height-map bodies.
@@ -1374,7 +1376,7 @@ void Box3DPhysicsServer3D::_free_rid(const RID& p_rid) {
 			memdelete(default_area);
 			area_owner.free(default_area_rid);
 		}
-		active_spaces.erase(space);
+		active_spaces.erase(p_rid.get_id());
 		memdelete(space);
 		space_owner.free(p_rid);
 		return;
@@ -1385,15 +1387,100 @@ void Box3DPhysicsServer3D::_set_active(bool p_active) {
 	active = p_active;
 }
 
-void Box3DPhysicsServer3D::_init() {}
+void Box3DPhysicsServer3D::_init() {
+	// Physics spec §4 and §6 (WP-1025): one step per physics tick, on the main thread,
+	// after every _physics_process. A separate physics thread moves the step off that
+	// order, so the server refuses to run instead of running out of order.
+	if (box3d_separate_thread_requested()) {
+		refuses_to_step = true;
+		ERR_PRINT("Box3D Physics: physics/3d/run_on_separate_thread must be off. The simulation "
+				  "steps on the main thread after _physics_process, in a fixed order (physics spec "
+				  "sections 4 and 6). Turn the setting off in Project Settings > Physics > 3D; until then "
+				  "nothing is simulated.");
+	}
+}
 
 void Box3DPhysicsServer3D::_step(float p_step) {
-	if (!active) {
+	// TR-10: every active space steps exactly once per Godot physics tick by the fixed
+	// step. Godot's delta (p_step) carries the tick rate and time scale and is ignored, so
+	// slow motion through fewer ticks per second never changes the simulation.
+	(void)p_step;
+	if (!active || refuses_to_step) {
 		return;
 	}
-	for (Box3DSpace3D* space : active_spaces) {
-		space->step((float)p_step);
+	busy++;
+	// A snapshot, re-resolved per space: a Box3DWorld signal emitted inside a step may
+	// free a World3D and with it a space (and its map entry).
+	for (const RID& rid : _active_space_rids()) {
+		Box3DSpace3D* space = space_owner.get_or_null(rid);
+		if (space != nullptr && space->is_active() && !space->is_step_held()) {
+			space->step(BOX3D_FIXED_STEP);
+		}
 	}
+	busy--;
+}
+
+LocalVector<RID> Box3DPhysicsServer3D::_active_space_rids() const {
+	LocalVector<RID> rids;
+	rids.reserve(active_spaces.size());
+	for (const auto& entry : active_spaces) {
+		rids.push_back(entry.second->get_rid());
+	}
+	return rids;
+}
+
+void Box3DPhysicsServer3D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("space_set_step_held", "space", "held"), &Box3DPhysicsServer3D::space_set_step_held);
+	ClassDB::bind_method(D_METHOD("space_is_step_held", "space"), &Box3DPhysicsServer3D::space_is_step_held);
+	ClassDB::bind_method(D_METHOD("space_step_ticks", "space", "ticks"), &Box3DPhysicsServer3D::space_step_ticks);
+	ClassDB::bind_method(D_METHOD("space_get_step_count", "space"), &Box3DPhysicsServer3D::space_get_step_count);
+}
+
+void Box3DPhysicsServer3D::space_set_step_held(const RID& p_space, bool p_held) {
+	Box3DSpace3D* space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL(space);
+	space->set_step_held(p_held);
+}
+
+bool Box3DPhysicsServer3D::space_is_step_held(const RID& p_space) const {
+	Box3DSpace3D* space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, false);
+	return space->is_step_held();
+}
+
+int64_t Box3DPhysicsServer3D::space_step_ticks(const RID& p_space, int64_t p_ticks) {
+	Box3DSpace3D* space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, 0);
+	// busy covers the server's own step and flush and every manual step and its flush,
+	// for any space, active or not (a space never activated is not in active_spaces).
+	ERR_FAIL_COND_V_MSG(busy > 0 || _is_flushing_queries() || space->is_flushing_queries(), 0,
+						"Box3D Physics: space_step_ticks() refused inside the server's own step or flush "
+						"(a body or area callback, or a Box3DWorld signal). Call it from _physics_process "
+						"or idle code.");
+	if (refuses_to_step || p_ticks <= 0) {
+		return 0;
+	}
+	busy++;
+	int64_t taken = 0;
+	for (int64_t i = 0; i < p_ticks; i++) {
+		// A callback of the previous flush may have freed the space.
+		space = space_owner.get_or_null(p_space);
+		if (space == nullptr) {
+			break;
+		}
+		space->step(BOX3D_FIXED_STEP);
+		taken++;
+		// The copy-back of this step: state sync, force integration, area events.
+		space->flush_queries();
+	}
+	busy--;
+	return taken;
+}
+
+int64_t Box3DPhysicsServer3D::space_get_step_count(const RID& p_space) const {
+	Box3DSpace3D* space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, 0);
+	return (int64_t)space->get_step_count();
 }
 
 void Box3DPhysicsServer3D::_sync() {}
@@ -1402,9 +1489,15 @@ void Box3DPhysicsServer3D::_flush_queries() {
 	if (!active) {
 		return;
 	}
-	for (Box3DSpace3D* space : active_spaces) {
-		space->flush_queries();
+	busy++;
+	// A snapshot, re-resolved per space: a state-sync or area callback may free a space.
+	for (const RID& rid : _active_space_rids()) {
+		Box3DSpace3D* space = space_owner.get_or_null(rid);
+		if (space != nullptr && space->is_active()) {
+			space->flush_queries();
+		}
 	}
+	busy--;
 }
 
 void Box3DPhysicsServer3D::_end_sync() {}
@@ -1412,8 +1505,8 @@ void Box3DPhysicsServer3D::_end_sync() {}
 void Box3DPhysicsServer3D::_finish() {}
 
 bool Box3DPhysicsServer3D::_is_flushing_queries() const {
-	for (Box3DSpace3D* space : active_spaces) {
-		if (space->is_flushing_queries()) {
+	for (const auto& entry : active_spaces) {
+		if (entry.second->is_flushing_queries()) {
 			return true;
 		}
 	}
@@ -1422,8 +1515,8 @@ bool Box3DPhysicsServer3D::_is_flushing_queries() const {
 
 int32_t Box3DPhysicsServer3D::_get_process_info(PhysicsServer3D::ProcessInfo p_process_info) {
 	int32_t total = 0;
-	for (const Box3DSpace3D* space : active_spaces) {
-		const b3Counters counters = b3World_GetCounters(space->get_world_id());
+	for (const auto& entry : active_spaces) {
+		const b3Counters counters = b3World_GetCounters(entry.second->get_world_id());
 		switch (p_process_info) {
 		case PhysicsServer3D::INFO_ACTIVE_OBJECTS:
 			total += counters.bodyCount;

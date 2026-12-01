@@ -18,6 +18,7 @@
 
 #include "box3d_contact_rules.h"
 #include "box3d_replay.h"
+#include "server/spaces/box3d_space_listener.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -25,6 +26,8 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+class Box3DSpace3D;
 
 namespace godot {
 
@@ -40,11 +43,21 @@ class MultiMeshInstance3D;
 // A Box3DWorld owns a Box3D simulation. Add Box3DBody nodes anywhere beneath it.
 // The world drives the simulation every physics frame: it pushes kinematic
 // bodies in, steps Box3D, then reads dynamic bodies out.
-class Box3DWorld : public Node3D {
+//
+// When Box3D is Godot's physics engine (the "Box3D Physics" server, src/server/),
+// a Box3DWorld does not create a b3World of its own: it joins the server's space
+// for its viewport, so its bodies and Godot's physics nodes share one world
+// (WP-1025). The server then owns the step: one fixed step per physics tick, and
+// this node's step() and auto_step do nothing. See src/server/README.md.
+class Box3DWorld : public Node3D, public Box3DSpaceListener {
 	GDCLASS(Box3DWorld, Node3D)
 
 private:
 	b3WorldId world_id = b3_nullWorldId;
+	// The server space this world joined, or null for a world of its own.
+	Box3DSpace3D *shared_space = nullptr;
+	// step() on a shared world warns once.
+	bool shared_step_warned = false;
 	Vector3 gravity = Vector3(0, -9.8f, 0);
 	int substep_count = 4;
 	bool auto_step = true;
@@ -225,6 +238,14 @@ private:
 	mutable bool step_pending_apply = false; // main thread only
 
 	void ensure_world();
+	// Joins the server space of this node's viewport. Returns false when Box3D is not
+	// the physics engine (the world is then created as before), true otherwise, even
+	// when no space can be joined yet (not in the tree): a world of its own would
+	// never meet the server's bodies.
+	bool join_server_space();
+	void leave_server_space();
+	// The node's world-level solver settings, applied to the shared world on joining.
+	void apply_settings_to_shared_world();
 	// Editor-only: true when any descendant is a Box3DBody. Walks the subtree,
 	// so it is only ever called from _get_configuration_warnings().
 	static bool has_body_descendant(const Node *p_node);
@@ -296,6 +317,29 @@ protected:
 	void _notification(int p_what);
 
 public:
+	// --- Box3DSpaceListener (a world shared with the physics server, WP-1025) ---
+	void space_pre_step(float p_step) override;
+	void space_post_step(float p_step) override;
+	void space_destroyed() override;
+
+	// True when this world joined the physics server's space.
+	bool is_shared_with_server() const { return shared_space != nullptr; }
+	// True when Box3D is Godot's physics engine (the server exists).
+	static bool is_server_active();
+	// True when p_world is a server space's world (shared or not).
+	static bool is_server_world(b3WorldId p_world);
+	// The filter a node shape gets in p_world. In a server world the 32-bit layer and
+	// mask are packed the way the server packs Godot's (layer | mask << 32, mask |
+	// layer << 32), so a node shape and a server shape meet by Godot's either-mask
+	// rule; the space's custom filter keeps Box3D's both-masks rule between two node
+	// shapes. The _high halves cannot be carried and warn once. Elsewhere unchanged.
+	static b3Filter to_world_filter(b3WorldId p_world, b3Filter p_filter);
+	// A query filter for p_world: in a server world it keeps the low 32 bits, which
+	// gives exactly the old node-query result on packed node shapes.
+	static b3QueryFilter to_world_query_filter(b3WorldId p_world, uint64_t p_mask, uint64_t p_layer);
+	// Box3D's one custom-filter slot: a shared world hands the filter to the space.
+	void set_world_custom_filter(b3CustomFilterFcn *p_filter, void *p_context);
+
 	// Mirrors b3DebugMaterial (types.h:2927-2935): a shading preset the renderer
 	// reads from the high byte of a packed colour. Only meaningful to a renderer
 	// that honours it — the overlay here is unshaded lines and masks it off —

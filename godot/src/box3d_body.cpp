@@ -6,6 +6,7 @@
 #include "box3d_collision_shape.h"
 #include "box3d_conversions.h"
 #include "box3d_joint.h"
+#include "box3d_user_data.h"
 #include "box3d_world.h"
 
 #include <godot_cpp/classes/box_mesh.hpp>
@@ -160,6 +161,10 @@ b3Filter Box3DBody::make_filter() const {
 	filter.categoryBits = ((uint64_t)collision_layer_high << 32) | (uint64_t)collision_layer;
 	filter.maskBits = ((uint64_t)collision_mask_high << 32) | (uint64_t)collision_mask;
 	filter.groupIndex = collision_group;
+	// Packed for a world shared with the physics server (WP-1025); unchanged otherwise.
+	if (b3Body_IsValid(body_id)) {
+		filter = Box3DWorld::to_world_filter(b3Body_GetWorld(body_id), filter);
+	}
 	return filter;
 }
 
@@ -168,7 +173,7 @@ b3Filter Box3DBody::make_filter() const {
 // is not the body's to overwrite (P-019). The shape's userData is the authoring
 // node, or null for a body's own shape_type shape.
 static Box3DCollisionShape *shape_node_of(b3ShapeId p_id) {
-	return (Box3DCollisionShape *)b3Shape_GetUserData(p_id);
+	return box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(p_id));
 }
 
 void Box3DBody::apply_filter() {
@@ -376,6 +381,9 @@ void Box3DBody::build_shapes() {
 	shape_def.baseMaterial.userMaterialId = (uint64_t)user_material_id;
 	shape_def.enableContactEvents = contact_monitor;
 	shape_def.filter = make_filter();
+	// In a world shared with the physics server, every node shape asks the space's
+	// custom filter, which keeps Box3D's both-masks rule between node shapes (WP-1025).
+	shape_def.enableCustomFiltering = Box3DWorld::is_server_world(b3Body_GetWorld(body_id));
 	shape_def.isSensor = is_sensor;
 	shape_def.explosionScale = (float)explosion_scale;
 	shape_def.invokeContactCreation = invoke_contact_creation;
@@ -1002,7 +1010,9 @@ void Box3DBody::create_child_shape(Box3DCollisionShape *p_shape, const Transform
 	// Events and the filter are the body's unless this shape overrides them
 	// (P-019). EVENT_INHERIT resolves to exactly what the body would have set.
 	sd.enableContactEvents = Box3DCollisionShape::resolve_event(p_shape->get_contact_event_mode(), contact_monitor);
-	sd.filter = p_shape->has_filter_override() ? p_shape->make_filter() : make_filter();
+	sd.filter = p_shape->has_filter_override()
+			? Box3DWorld::to_world_filter(b3Body_GetWorld(body_id), p_shape->make_filter())
+			: make_filter();
 	sd.isSensor = is_sensor;
 	// Shape-def flags that live on the body, as the material and filter do.
 	sd.explosionScale = (float)explosion_scale;
@@ -1014,7 +1024,8 @@ void Box3DBody::create_child_shape(Box3DCollisionShape *p_shape, const Transform
 	// The two Box3DContactRules opt-ins (P-019's stated omission and P-020's
 	// enableCustomFiltering): a rule table only sees a pair when at least one
 	// of its shapes asks for it.
-	sd.enableCustomFiltering = p_shape->get_custom_filtering();
+	// Always on in a world shared with the physics server (see the body's own shape).
+	sd.enableCustomFiltering = p_shape->get_custom_filtering() || Box3DWorld::is_server_world(b3Body_GetWorld(body_id));
 	sd.enablePreSolveEvents = p_shape->get_pre_solve_events();
 	sd.enableSensorEvents = Box3DCollisionShape::resolve_event(p_shape->get_sensor_event_mode(), sensor_events);
 	sd.enableHitEvents = Box3DCollisionShape::resolve_event(p_shape->get_hit_event_mode(), hit_events);
@@ -1288,6 +1299,7 @@ bool Box3DBody::create_baked_compound(const Transform3D &p_body_inv) {
 			sd.density = (float)density;
 			sd.enableContactEvents = contact_monitor;
 			sd.filter = make_filter();
+			sd.enableCustomFiltering = Box3DWorld::is_server_world(b3Body_GetWorld(body_id));
 			sd.isSensor = false;
 			sd.explosionScale = (float)explosion_scale;
 			sd.invokeContactCreation = invoke_contact_creation;
@@ -1945,7 +1957,7 @@ Dictionary cast_result_to_dict(const b3BodyCastResult &r) {
 	out["position"] = to_gd_pos(r.point);
 	out["normal"] = to_gd(r.normal);
 	out["fraction"] = (double)r.fraction;
-	out["shape"] = (Box3DCollisionShape *)b3Shape_GetUserData(r.shapeId);
+	out["shape"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(r.shapeId));
 	out["triangle_index"] = r.triangleIndex;
 	out["user_material"] = (int64_t)r.userMaterialId;
 	out["iterations"] = r.iterations;
@@ -1963,9 +1975,7 @@ Dictionary Box3DBody::cast_ray(const Vector3 &p_from, const Vector3 &p_to, const
 	}
 	// Two-way filtering: maskBits is what the query looks for, categoryBits is
 	// what it is (src/shape.h:151-155).
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	b3BodyCastResult r = b3Body_CastRay(body_id, to_b3_pos(p_from), to_b3(p_to - p_from), filter,
 			1.0f, query_pose(body_id, p_body_xform));
 	return cast_result_to_dict(r);
@@ -1984,9 +1994,7 @@ Dictionary Box3DBody::cast_box(const Vector3 &p_from, const Vector3 &p_to, const
 	proxy.points = points;
 	proxy.count = 8;
 	proxy.radius = 0.0f;
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	// canEncroach false: a cast that starts already overlapping reports a zero
 	// fraction rather than sweeping out of the overlap, which is the answer a
 	// "can I move there" test wants.
@@ -2006,9 +2014,7 @@ bool Box3DBody::overlaps_box(const Vector3 &p_center, const Vector3 &p_size, con
 	proxy.points = points;
 	proxy.count = 8;
 	proxy.radius = 0.0f;
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	return b3Body_OverlapShape(body_id, to_b3_pos(p_center), &proxy, filter, query_pose(body_id, p_body_xform));
 }
 
@@ -2025,9 +2031,7 @@ Dictionary Box3DBody::cast_shape(const PackedVector3Array &p_points, double p_ra
 	proxy.points = points.data();
 	proxy.count = (int)points.size();
 	proxy.radius = (float)Math::abs(p_radius);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	// canEncroach lets a rounded proxy that starts touching slide a little
 	// closer instead of reporting an immediate zero-fraction hit
 	// (types.h:1419-1420); maxFraction cuts the sweep short.
@@ -2047,9 +2051,7 @@ bool Box3DBody::overlaps_shape(const PackedVector3Array &p_points, double p_radi
 	proxy.points = points.data();
 	proxy.count = (int)points.size();
 	proxy.radius = (float)Math::abs(p_radius);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	return b3Body_OverlapShape(body_id, origin, &proxy, filter, query_pose(body_id, p_body_xform));
 }
 
@@ -2065,9 +2067,7 @@ Array Box3DBody::collide_mover(const Vector3 &p_point_a, const Vector3 &p_point_
 	mover.center1 = b3Vec3_zero;
 	mover.center2 = to_b3(p_point_b - p_point_a);
 	mover.radius = (float)Math::abs(p_radius);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	const b3WorldTransform pose = query_pose(body_id, p_body_xform);
 
 	// The call fills at most planeCapacity and returns how many it wrote, so
@@ -2093,7 +2093,7 @@ Array Box3DBody::collide_mover(const Vector3 &p_point_a, const Vector3 &p_point_
 		entry["distance"] = (double)r.plane.offset;
 		entry["position"] = to_gd_pos(b3OffsetPos(origin, r.point));
 		entry["collider"] = const_cast<Box3DBody *>(this);
-		entry["shape"] = (Object *)b3Shape_GetUserData(results[(size_t)i].shapeId);
+		entry["shape"] = static_cast<Object *>(box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(results[(size_t)i].shapeId)));
 		out.push_back(entry);
 	}
 	return out;
@@ -2113,9 +2113,7 @@ Dictionary Box3DBody::time_of_impact_mover(const Vector3 &p_point_a, const Vecto
 	mover.center1 = b3Vec3_zero;
 	mover.center2 = to_b3(p_point_b - p_point_a);
 	mover.radius = (float)Math::abs(p_radius);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = Box3DWorld::to_world_query_filter(b3Body_GetWorld(body_id), p_mask, p_layer);
 	b3BodyTOIResult r = b3Body_TimeOfImpactMover(body_id, origin, &mover, to_b3(p_translation), filter,
 			query_pose(body_id, p_body_start), query_pose(body_id, p_body_end));
 	// A miss leaves the fraction at its initial 1 and the point at the origin
@@ -2128,7 +2126,7 @@ Dictionary Box3DBody::time_of_impact_mover(const Vector3 &p_point_a, const Vecto
 	out["fraction"] = (double)r.fraction;
 	out["position"] = to_gd_pos(r.point);
 	out["normal"] = to_gd(r.normal);
-	out["shape"] = (Box3DCollisionShape *)b3Shape_GetUserData(r.shapeId);
+	out["shape"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(r.shapeId));
 	return out;
 }
 
@@ -2190,7 +2188,7 @@ Array Box3DBody::get_joints() const {
 		}
 		// Set by Box3DJoint at creation, the same route the world's joint
 		// events take back to a node.
-		Box3DJoint *node = (Box3DJoint *)b3Joint_GetUserData(ids[(size_t)i]);
+		Box3DJoint *node = box3d_node_object<Box3DJoint>(b3Joint_GetUserData(ids[(size_t)i]));
 		if (node != nullptr) {
 			out.push_back(node);
 		}
@@ -2235,9 +2233,10 @@ Array Box3DBody::contacts_to_array(const b3ContactData *p_contacts, int p_count,
 		b3ShapeId other_shape = self_is_a ? c.shapeIdB : c.shapeIdA;
 
 		Dictionary entry;
-		entry["collider"] = (Box3DBody *)b3Body_GetUserData(b3Shape_GetBody(other_shape));
-		entry["shape"] = (Box3DCollisionShape *)b3Shape_GetUserData(own_shape);
-		entry["collider_shape"] = (Box3DCollisionShape *)b3Shape_GetUserData(other_shape);
+		// Null for a server body (a Godot physics node) in a shared world (WP-1025).
+		entry["collider"] = box3d_node_object<Box3DBody>(b3Body_GetUserData(b3Shape_GetBody(other_shape)));
+		entry["shape"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(own_shape));
+		entry["collider_shape"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(other_shape));
 
 		// Anchors are relative to each body's center of mass, and the manifold
 		// normal points from shape A to shape B.
@@ -2311,7 +2310,7 @@ Array Box3DBody::get_overlapping_bodies() const {
 			if (!b3Shape_IsValid(visitors[(size_t)v])) {
 				continue;
 			}
-			Box3DBody *other = (Box3DBody *)b3Body_GetUserData(b3Shape_GetBody(visitors[(size_t)v]));
+			Box3DBody *other = box3d_node_object<Box3DBody>(b3Body_GetUserData(b3Shape_GetBody(visitors[(size_t)v])));
 			if (other != nullptr && !out.has(other)) {
 				out.push_back(other);
 			}

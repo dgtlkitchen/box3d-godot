@@ -9,6 +9,13 @@
 #include <godot_cpp/variant/transform3d.hpp>
 
 #include <box3d/id.h>
+#include <box3d/types.h>
+
+#include "box3d_space_listener.hpp"
+
+#include <cstdint>
+#include <map>
+#include <vector>
 
 using namespace godot;
 
@@ -52,17 +59,38 @@ class Box3DSpace3D {
 
 	bool is_flushing_queries() const { return flushing_queries; }
 
-	void register_body(Box3DBodyImpl3D* p_body) { bodies.insert(p_body); }
+	void register_body(Box3DBodyImpl3D* p_body);
 
-	void unregister_body(Box3DBodyImpl3D* p_body) { bodies.erase(p_body); }
+	void unregister_body(Box3DBodyImpl3D* p_body);
 
-	void register_area(Box3DAreaImpl3D* p_area) { areas.insert(p_area); }
+	void register_area(Box3DAreaImpl3D* p_area);
 
-	void unregister_area(Box3DAreaImpl3D* p_area) { areas.erase(p_area); }
+	void unregister_area(Box3DAreaImpl3D* p_area);
 
-	// Applies area gravity/damp overrides + constant-force accumulators, steps the world,
-	// then immediately drains every Box3D event array into the pending queues below.
+	// Applies area gravity/damp overrides + constant-force accumulators, steps the world
+	// once by p_step with the configured sub-steps, then immediately drains every Box3D
+	// event array into the pending queues below. The server always passes the fixed step
+	// (box3d_fixed_step(), physics spec §4), never Godot's delta (WP-1025).
 	void step(float p_step);
+
+	// Steps taken since the space was created (one per server step while active).
+	uint64_t get_step_count() const { return step_count; }
+
+	// A held space keeps its place among the active spaces (its copy-back to nodes and
+	// its queries keep working), but the server's automatic step skips it (WP-1025 W5).
+	bool is_step_held() const { return step_held; }
+
+	void set_step_held(bool p_held) { step_held = p_held; }
+
+	// --- Sharing the b3World with Box3DWorld nodes (WP-1025) ---
+
+	void add_listener(Box3DSpaceListener* p_listener);
+
+	void remove_listener(Box3DSpaceListener* p_listener);
+
+	// The node binding's own custom filter (Box3DContactRules), consulted for pairs that
+	// involve a node shape. The space keeps Box3D's single custom-filter slot for itself.
+	void set_node_filter(b3CustomFilterFcn* p_filter, void* p_context);
 
 	// Drains the pending queues, invoking every queued callable directly (this call *is*
 	// the deferred point, so callables run synchronously here rather than via
@@ -126,8 +154,24 @@ class Box3DSpace3D {
 	Box3DPhysicsDirectSpaceState3D* direct_state = nullptr;
 	Box3DAreaImpl3D* default_area = nullptr;
 
-	HashSet<Box3DBodyImpl3D*> bodies;
-	HashSet<Box3DAreaImpl3D*> areas;
+	static bool shared_filter(b3ShapeId p_shape_a, b3ShapeId p_shape_b, void* p_context);
+
+	// Ordered by RID id, i.e. creation order, so every walk over them has a stated order
+	// that a removal does not reshuffle (physics spec §6.1 rule 6).
+	std::map<uint64_t, Box3DBodyImpl3D*> bodies;
+	std::map<uint64_t, Box3DAreaImpl3D*> areas;
+
+	// In join order.
+	std::vector<Box3DSpaceListener*> listeners;
+	b3CustomFilterFcn* node_filter = nullptr;
+	void* node_filter_context = nullptr;
+	uint64_t step_count = 0;
+	bool step_held = false;
+	// Set by step(), cleared by flush_queries(). Body callbacks (force integration, state
+	// sync) run only in the first flush after a step, so each step gets exactly one
+	// _integrate_forces whatever the number of Godot ticks around it (WP-1025 review 1).
+	// True at creation: the first flush prepares the first step.
+	bool stepped_since_flush = true;
 
 	HashMap<SensorPairKey, SensorPair, SensorPairKey> sensor_pairs;
 	LocalVector<PendingAreaEvent> pending_area_events;

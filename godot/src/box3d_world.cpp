@@ -7,6 +7,12 @@
 #include "box3d_collision_shape.h"
 #include "box3d_conversions.h"
 #include "box3d_joint.h"
+#include "box3d_user_data.h"
+// Complete types the server header's extension virtuals need.
+#include <godot_cpp/classes/physics_direct_body_state3d.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include "server/servers/box3d_physics_server_3d.hpp"
+#include "server/spaces/box3d_space_3d.hpp"
 
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/box_mesh.hpp>
@@ -24,6 +30,7 @@
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/sphere_mesh.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
+#include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/string.hpp>
 
@@ -47,10 +54,156 @@ Box3DWorld::~Box3DWorld() {
 	if (contact_rules.is_valid()) {
 		contact_rules->uninstall(this);
 	}
+	// A shared world belongs to the server's space: leave it, never destroy it.
+	leave_server_space();
 	if (b3World_IsValid(world_id)) {
 		b3DestroyWorld(world_id);
 		world_id = b3_nullWorldId;
 	}
+}
+
+// --- A world shared with the physics server (WP-1025) -------------------------
+
+bool Box3DWorld::is_server_active() {
+	return Box3DPhysicsServer3D::get_singleton() != nullptr;
+}
+
+bool Box3DWorld::is_server_world(b3WorldId p_world) {
+	// Box3DSpace3D tags its world's user data (box3d_user_data.h); a Box3DWorld's own
+	// world carries the untagged node.
+	return b3World_IsValid(p_world) && box3d_server_object<void>(b3World_GetUserData(p_world)) != nullptr;
+}
+
+b3Filter Box3DWorld::to_world_filter(b3WorldId p_world, b3Filter p_filter) {
+	if (!is_server_world(p_world)) {
+		return p_filter;
+	}
+	// mask_high defaults to all ones and means nothing without a layer_high, so only a
+	// layer in the high half is worth a warning.
+	if ((p_filter.categoryBits >> 32) != 0) {
+		WARN_PRINT_ONCE("Box3D: collision_layer_high and collision_mask_high are ignored in a world shared "
+						"with the Box3D physics server; only the low 32 layers apply (WP-1025).");
+	}
+	const uint64_t low = 0xFFFFFFFFull;
+	const uint64_t layer = p_filter.categoryBits & low;
+	const uint64_t mask = p_filter.maskBits & low;
+	b3Filter filter = p_filter;
+	filter.categoryBits = layer | (mask << 32);
+	filter.maskBits = mask | (layer << 32);
+	return filter;
+}
+
+b3QueryFilter Box3DWorld::to_world_query_filter(b3WorldId p_world, uint64_t p_mask, uint64_t p_layer) {
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	filter.maskBits = p_mask;
+	filter.categoryBits = p_layer;
+	if (is_server_world(p_world)) {
+		// Against a packed node shape (layer | mask << 32, mask | layer << 32) the low
+		// halves give Box3D's old test, (layer & query mask) && (mask & query layer).
+		// Against a server shape they give (layer & query mask) && (mask & query layer)
+		// too, Godot's layer and mask in the low halves.
+		filter.maskBits &= 0xFFFFFFFFull;
+		filter.categoryBits &= 0xFFFFFFFFull;
+	}
+	return filter;
+}
+
+void Box3DWorld::set_world_custom_filter(b3CustomFilterFcn *p_filter, void *p_context) {
+	if (shared_space != nullptr) {
+		shared_space->set_node_filter(p_filter, p_context);
+		return;
+	}
+	if (b3World_IsValid(world_id)) {
+		b3World_SetCustomFilterCallback(world_id, p_filter, p_context);
+	}
+}
+
+bool Box3DWorld::join_server_space() {
+	Box3DPhysicsServer3D *server = Box3DPhysicsServer3D::get_singleton();
+	if (server == nullptr) {
+		return false;
+	}
+	if (shared_space != nullptr || Engine::get_singleton()->is_editor_hint() || !is_inside_tree()) {
+		return true;
+	}
+	Ref<World3D> world_3d = get_world_3d();
+	if (world_3d.is_null()) {
+		return true;
+	}
+	Box3DSpace3D *space = server->get_space(world_3d->get_space());
+	if (space == nullptr) {
+		return true;
+	}
+	shared_space = space;
+	world_id = space->get_world_id();
+	space->add_listener(this);
+	apply_settings_to_shared_world();
+	if (contact_rules.is_valid()) {
+		contact_rules->install(this);
+	}
+	return true;
+}
+
+void Box3DWorld::leave_server_space() {
+	if (shared_space == nullptr) {
+		return;
+	}
+	if (contact_rules.is_valid()) {
+		contact_rules->uninstall(this);
+	}
+	shared_space->remove_listener(this);
+	shared_space = nullptr;
+	world_id = b3_nullWorldId;
+}
+
+// The world-level settings of this node that Box3D can change on a live world. Gravity,
+// the worker count and the sub-steps belong to the server (its default area and
+// physics/box3d/*); the capacities are creation-time and do not apply. With two nodes
+// in one viewport the last to join wins.
+void Box3DWorld::apply_settings_to_shared_world() {
+	if (!b3World_IsValid(world_id)) {
+		return;
+	}
+	b3World_SetContactTuning(world_id, (float)contact_hertz, (float)contact_damping, (float)contact_speed);
+	b3World_SetContactRecycleDistance(world_id, (float)contact_recycle_distance);
+	b3World_EnableWarmStarting(world_id, enable_warm_starting);
+	b3World_EnableSSE2Fallback(world_id, sse2_fallback);
+	b3World_EnableContinuous(world_id, continuous_collision);
+	if (max_linear_speed > 0.0) {
+		b3World_SetMaximumLinearSpeed(world_id, (float)max_linear_speed);
+	}
+	b3World_EnableSleeping(world_id, enable_sleep);
+	b3World_SetHitEventThreshold(world_id, (float)hit_event_threshold);
+	b3World_SetRestitutionThreshold(world_id, (float)restitution_threshold);
+	b3World_SetRestitutionIterations(world_id, restitution_iterations);
+	b3World_EnableRestitutionPropagation(world_id, enable_restitution_propagation);
+	b3World_SetIsotropicInertiaTolerance(world_id, (float)isotropic_inertia_tolerance);
+}
+
+// Before the server's b3World_Step: push this world's kinematic targets in, as step()
+// does in a world of its own.
+void Box3DWorld::space_pre_step(float p_step) {
+	for (Box3DBody *body : bodies) {
+		if (body != nullptr) {
+			body->sync_to_physics((double)p_step);
+		}
+	}
+}
+
+// After it: read this world's bodies and events out, as step() does.
+void Box3DWorld::space_post_step(float p_step) {
+	last_step_delta = (double)p_step;
+	sync_bodies_from_move_events();
+	dispatch_contact_events();
+	dispatch_sensor_events();
+	dispatch_joint_events();
+	dispatch_body_events();
+	debug_step_dirty = true;
+}
+
+void Box3DWorld::space_destroyed() {
+	shared_space = nullptr;
+	world_id = b3_nullWorldId;
 }
 
 void Box3DWorld::step_world(b3WorldId p_id, double p_delta, int p_substeps) {
@@ -432,6 +585,10 @@ void Box3DWorld::ensure_world() {
 	if (b3World_IsValid(world_id)) {
 		return;
 	}
+	// Box3D is the physics engine: join its space instead of building a second world.
+	if (join_server_space()) {
+		return;
+	}
 	// No-op after the first call; only does anything if class registration ran
 	// before ProjectSettings was reachable.
 	apply_length_units_setting();
@@ -566,6 +723,16 @@ void Box3DWorld::unregister_body(Box3DBody *p_body) {
 
 void Box3DWorld::step(double p_delta) {
 	ensure_world();
+	// TR-10: with Box3D as the physics engine the server steps the shared world once per
+	// physics tick by the fixed step; a node never steps it (WP-1025).
+	if (is_server_active()) {
+		if (!shared_step_warned) {
+			shared_step_warned = true;
+			UtilityFunctions::push_warning("Box3DWorld.step(): ignored, the Box3D physics server steps this "
+										   "world once per physics tick (WP-1025, physics spec section 11).");
+		}
+		return;
+	}
 	// A zero step is legal and useful: upstream runs the broad phase and
 	// collision but skips the solver, so contact and sensor events still
 	// arrive (box3d.h:49-51, src/physics_world.c:1135-1163). Negative, NaN
@@ -635,7 +802,13 @@ Box3DBody *Box3DWorld::body_from_shape(b3ShapeId p_shape) {
 	if (!b3Body_IsValid(body_id)) {
 		return nullptr;
 	}
-	return static_cast<Box3DBody *>(b3Body_GetUserData(body_id));
+	// Null for a server body in a shared world, and for a body of another Box3DWorld
+	// that joined the same server space (WP-1025).
+	Box3DBody *body = box3d_node_object<Box3DBody>(b3Body_GetUserData(body_id));
+	if (body != nullptr && shared_space != nullptr && body->get_owner_world() != this) {
+		return nullptr;
+	}
+	return body;
 }
 
 Vector3i Box3DWorld::store_contact_id(b3ContactId p_id) {
@@ -656,7 +829,7 @@ Object *Box3DWorld::shape_node_from(b3ShapeId p_shape) {
 	if (!b3Shape_IsValid(p_shape)) {
 		return nullptr;
 	}
-	return (Box3DCollisionShape *)b3Shape_GetUserData(p_shape);
+	return box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(p_shape));
 }
 
 void Box3DWorld::dispatch_contact_events() {
@@ -676,6 +849,11 @@ void Box3DWorld::dispatch_contact_events() {
 		const b3ContactBeginTouchEvent &begin = events.beginEvents[i];
 		Box3DBody *a = body_from_shape(begin.shapeIdA);
 		Box3DBody *b = body_from_shape(begin.shapeIdB);
+		// A shared world reports every pair in the space: only pairs with a body of this
+		// world are this world's (not server pairs, not another Box3DWorld's).
+		if (shared_space != nullptr && a == nullptr && b == nullptr) {
+			continue;
+		}
 		if (a != nullptr && b != nullptr) {
 			a->emit_contact_begin(b);
 			b->emit_contact_begin(a);
@@ -694,6 +872,11 @@ void Box3DWorld::dispatch_contact_events() {
 		const b3ContactEndTouchEvent &end = events.endEvents[i];
 		Box3DBody *a = body_from_shape(end.shapeIdA);
 		Box3DBody *b = body_from_shape(end.shapeIdB);
+		// A shared world reports every pair in the space: only pairs with a body of this
+		// world are this world's (not server pairs, not another Box3DWorld's).
+		if (shared_space != nullptr && a == nullptr && b == nullptr) {
+			continue;
+		}
 		if (a != nullptr && b != nullptr) {
 			a->emit_contact_end(b);
 			b->emit_contact_end(a);
@@ -731,14 +914,19 @@ void Box3DWorld::dispatch_contact_events() {
 		const b3ContactHitEvent &hit = events.hitEvents[i];
 		Box3DBody *a = body_from_shape(hit.shapeIdA);
 		Box3DBody *b = body_from_shape(hit.shapeIdB);
+		// A shared world reports every pair in the space: only pairs with a body of this
+		// world are this world's (not server pairs, not another Box3DWorld's).
+		if (shared_space != nullptr && a == nullptr && b == nullptr) {
+			continue;
+		}
 		if (report_hits) {
 			Dictionary d;
 			d["body_a"] = a;
 			d["body_b"] = b;
 			// Null when the shape came from the body's own shape_type rather
 			// than from a Box3DCollisionShape child.
-			d["shape_a"] = (Box3DCollisionShape *)b3Shape_GetUserData(hit.shapeIdA);
-			d["shape_b"] = (Box3DCollisionShape *)b3Shape_GetUserData(hit.shapeIdB);
+			d["shape_a"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(hit.shapeIdA));
+			d["shape_b"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(hit.shapeIdB));
 			d["point"] = to_gd_pos(hit.point);
 			d["normal"] = to_gd(hit.normal); // points from A towards B
 			d["approach_speed"] = (double)hit.approachSpeed; // m/s, always positive
@@ -817,8 +1005,8 @@ void Box3DWorld::sync_bodies_from_move_events() {
 	b3BodyEvents events = b3World_GetBodyEvents(world_id);
 	for (int i = 0; i < events.moveCount; ++i) {
 		const b3BodyMoveEvent &move = events.moveEvents[i];
-		Box3DBody *body = static_cast<Box3DBody *>(move.userData);
-		if (body != nullptr) {
+		Box3DBody *body = box3d_node_object<Box3DBody>(move.userData);
+		if (body != nullptr && (shared_space == nullptr || body->get_owner_world() == this)) {
 			body->sync_from_move_event(move.transform, move.fellAsleep);
 		}
 	}
@@ -856,8 +1044,8 @@ void Box3DWorld::dispatch_body_events() {
 		if (!event.fellAsleep) {
 			continue;
 		}
-		Box3DBody *body = static_cast<Box3DBody *>(event.userData);
-		if (body != nullptr) {
+		Box3DBody *body = box3d_node_object<Box3DBody>(event.userData);
+		if (body != nullptr && (shared_space == nullptr || body->get_owner_world() == this)) {
 			emit_signal("body_fell_asleep", body);
 		}
 	}
@@ -875,8 +1063,13 @@ Array Box3DWorld::get_move_events() const {
 	b3BodyEvents events = b3World_GetBodyEvents(world_id);
 	for (int i = 0; i < events.moveCount; ++i) {
 		const b3BodyMoveEvent &move = events.moveEvents[i];
+		Box3DBody *moved = box3d_node_object<Box3DBody>(move.userData);
+		// A shared world also moves server bodies and other worlds' bodies (WP-1025).
+		if (shared_space != nullptr && (moved == nullptr || moved->get_owner_world() != this)) {
+			continue;
+		}
 		Dictionary d;
-		d["body"] = static_cast<Object *>(static_cast<Box3DBody *>(move.userData));
+		d["body"] = static_cast<Object *>(moved);
 		d["transform"] = Transform3D(Basis(to_gd(move.transform.q)), to_gd_pos(move.transform.p));
 		d["fell_asleep"] = move.fellAsleep;
 		out.push_back(d);
@@ -904,7 +1097,7 @@ void Box3DWorld::dispatch_joint_events() {
 	b3JointEvents events = b3World_GetJointEvents(world_id);
 	for (int i = 0; i < events.count; ++i) {
 		const b3JointEvent &event = events.jointEvents[i];
-		Box3DJoint *joint = static_cast<Box3DJoint *>(event.userData);
+		Box3DJoint *joint = box3d_node_object<Box3DJoint>(event.userData);
 		if (joint == nullptr) {
 			continue;
 		}
@@ -965,6 +1158,12 @@ void Box3DWorld::_notification(int p_what) {
 		case NOTIFICATION_EXIT_TREE: {
 			stop_step_thread();
 			stop_recording();
+			if (shared_space != nullptr) {
+				// The world is the server space's; only this node's part leaves.
+				leave_server_space();
+				bodies.clear();
+				break;
+			}
 			if (contact_rules.is_valid()) {
 				contact_rules->uninstall(this);
 			}
@@ -975,7 +1174,8 @@ void Box3DWorld::_notification(int p_what) {
 			bodies.clear();
 		} break;
 		case NOTIFICATION_PHYSICS_PROCESS: {
-			if (auto_step && !Engine::get_singleton()->is_editor_hint()) {
+			// With Box3D as the physics engine auto_step does nothing: the server steps.
+			if (auto_step && !is_server_active() && !Engine::get_singleton()->is_editor_hint()) {
 				step(get_physics_process_delta_time());
 			}
 		} break;
@@ -984,7 +1184,8 @@ void Box3DWorld::_notification(int p_what) {
 
 void Box3DWorld::set_gravity(const Vector3 &p_gravity) {
 	gravity = p_gravity;
-	if (b3World_IsValid(world_id)) {
+	// A shared world takes its gravity from the server's default area.
+	if (b3World_IsValid(world_id) && shared_space == nullptr) {
 		join_async_step();
 		b3World_SetGravity(world_id, to_b3(gravity));
 	}
@@ -1048,7 +1249,8 @@ void Box3DWorld::set_worker_count(int p_count) {
 	// Live: b3World_SetWorkerCount tears down and rebuilds the worker contexts
 	// (src/physics_world.c:2272-2288), so this no longer waits for a world
 	// rebuild. It clamps to [1, B3_MAX_WORKERS] itself.
-	if (b3World_IsValid(world_id)) {
+	// A shared world's worker count is the server's (physics/box3d/worker_count).
+	if (b3World_IsValid(world_id) && shared_space == nullptr) {
 		join_async_step();
 		b3World_SetWorkerCount(world_id, worker_count);
 	}
@@ -1106,9 +1308,7 @@ Dictionary Box3DWorld::raycast(const Vector3 &p_from, const Vector3 &p_to, uint6
 	}
 	b3Pos origin = to_b3_pos(p_from);
 	b3Vec3 translation = to_b3(p_to - p_from);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	b3RayResult r = b3World_CastRayClosest(world_id, origin, translation, filter);
 	// b3RayResult carries the same two counters b3TreeStats does
 	// (types.h:1355-1361), so the closest-hit ray reports its cost too.
@@ -1122,15 +1322,16 @@ Dictionary Box3DWorld::raycast(const Vector3 &p_from, const Vector3 &p_to, uint6
 		result["position"] = to_gd_pos(r.point);
 		result["normal"] = to_gd(r.normal);
 		result["fraction"] = r.fraction;
-		result["shape"] = (Box3DCollisionShape *)b3Shape_GetUserData(r.shapeId);
+		result["shape"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(r.shapeId));
 		// Per-triangle on a mesh or height field, per-child on a compound.
 		result["user_material"] = (int64_t)r.userMaterialId;
 		result["triangle_index"] = r.triangleIndex;
 		result["child_index"] = r.childIndex;
 		b3BodyId body_id = b3Shape_GetBody(r.shapeId);
-		void *user_data = b3Body_GetUserData(body_id);
-		if (user_data != nullptr) {
-			result["collider"] = static_cast<Object *>(static_cast<Box3DBody *>(user_data));
+		// Null for a server body (a Godot physics node) in a shared world (WP-1025).
+		Box3DBody *collider = box3d_node_object<Box3DBody>(b3Body_GetUserData(body_id));
+		if (collider != nullptr) {
+			result["collider"] = static_cast<Object *>(collider);
 		}
 	} else {
 		result["hit"] = false;
@@ -1192,7 +1393,7 @@ float ray_all_result_cb(b3ShapeId p_shape, b3Pos p_point, b3Vec3 p_normal, float
 	RayAllContext *ctx = static_cast<RayAllContext *>(p_context);
 	Dictionary hit;
 	hit["collider"] = ctx->world->body_from_shape(p_shape);
-	hit["shape"] = (Box3DCollisionShape *)b3Shape_GetUserData(p_shape);
+	hit["shape"] = box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(p_shape));
 	hit["position"] = to_gd_pos(p_point);
 	hit["normal"] = to_gd(p_normal);
 	hit["fraction"] = (double)p_fraction;
@@ -1378,9 +1579,7 @@ Array Box3DWorld::raycast_all(const Vector3 &p_from, const Vector3 &p_to, uint64
 	if (!b3World_IsValid(world_id)) {
 		return out;
 	}
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	last_query_stats = b3World_CastRay(world_id, to_b3_pos(p_from), to_b3(p_to - p_from), filter, ray_all_result_cb, &ctx);
 	// Nearest first: the traversal order is unspecified (box3d.h:86), and
 	// nearest-first is what every caller of an all-hits ray wants.
@@ -1405,9 +1604,7 @@ Array Box3DWorld::overlap_sphere(const Vector3 &p_center, double p_radius, uint6
 	proxy.points = &point;
 	proxy.count = 1;
 	proxy.radius = (float)p_radius;
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	OverlapContext ctx;
 	ctx.world = this;
 	last_query_stats = b3World_OverlapShape(world_id, to_b3_pos(p_center), &proxy, filter, overlap_result_cb, &ctx);
@@ -1430,9 +1627,7 @@ Array Box3DWorld::overlap_box(const Vector3 &p_center, const Vector3 &p_size, ui
 	proxy.points = points;
 	proxy.count = 8;
 	proxy.radius = 0.0f;
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	OverlapContext ctx;
 	ctx.world = this;
 	// The proxy points are relative to the origin, which is what keeps the
@@ -1452,9 +1647,7 @@ Array Box3DWorld::run_overlap_proxy(const Box3DQueryProxy &p_shape, uint64_t p_m
 		return result;
 	}
 	const b3ShapeProxy proxy = p_shape.proxy();
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	OverlapContext ctx;
 	ctx.world = this;
 	last_query_stats = b3World_OverlapShape(world_id, p_shape.origin, &proxy, filter, overlap_result_cb, &ctx);
@@ -1471,9 +1664,7 @@ Dictionary Box3DWorld::run_cast_proxy(const Box3DQueryProxy &p_shape, const Vect
 		return result;
 	}
 	const b3ShapeProxy proxy = p_shape.proxy();
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	CastContext ctx;
 	ctx.world = this;
 	last_query_stats = b3World_CastShape(world_id, p_shape.origin, &proxy, to_b3(p_motion), filter, cast_result_cb, &ctx);
@@ -1531,7 +1722,7 @@ struct CollideMoverContext {
 bool collide_mover_cb(b3ShapeId p_shape, const b3PlaneResult *p_results, int p_count, void *p_context) {
 	CollideMoverContext *ctx = static_cast<CollideMoverContext *>(p_context);
 	Box3DBody *body = ctx->world->body_from_shape(p_shape);
-	Object *shape_node = (Object *)(Box3DCollisionShape *)b3Shape_GetUserData(p_shape);
+	Object *shape_node = (Object *)box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(p_shape));
 	for (int i = 0; i < p_count; ++i) {
 		Dictionary entry;
 		entry["normal"] = to_gd(p_results[i].plane.normal);
@@ -1562,9 +1753,7 @@ Array Box3DWorld::collide_mover(const Vector3 &p_point_a, const Vector3 &p_point
 	mover.center1 = b3Vec3_zero;
 	mover.center2 = to_b3(p_point_b - p_point_a);
 	mover.radius = (float)Math::abs(p_radius);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	b3World_CollideMover(world_id, ctx.origin, &mover, filter, collide_mover_cb, &ctx);
 	return out;
 }
@@ -1581,9 +1770,7 @@ Array Box3DWorld::overlap_aabb(const AABB &p_aabb, uint64_t p_mask, uint64_t p_l
 	b3AABB aabb;
 	aabb.lowerBound = to_b3(lower.min(upper));
 	aabb.upperBound = to_b3(lower.max(upper));
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	OverlapContext ctx;
 	ctx.world = this;
 	// Broad phase only: upstream says "potentially overlap" (box3d.h:74-75),
@@ -1609,9 +1796,7 @@ Dictionary Box3DWorld::shape_cast_box(const Vector3 &p_from, const Vector3 &p_to
 	proxy.points = points;
 	proxy.count = 8;
 	proxy.radius = 0.0f;
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	CastContext ctx;
 	ctx.world = this;
 	last_query_stats = b3World_CastShape(world_id, to_b3_pos(p_from), &proxy, to_b3(p_to - p_from), filter, cast_result_cb, &ctx);
@@ -1651,8 +1836,8 @@ Dictionary Box3DWorld::get_contact_data(const Vector3i &p_contact) const {
 	out["contact_id"] = p_contact;
 	const b3BodyId body_a = b3Shape_GetBody(data.shapeIdA);
 	const b3BodyId body_b = b3Shape_GetBody(data.shapeIdB);
-	out["body_a"] = (Box3DBody *)b3Body_GetUserData(body_a);
-	out["body_b"] = (Box3DBody *)b3Body_GetUserData(body_b);
+	out["body_a"] = box3d_node_object<Box3DBody>(b3Body_GetUserData(body_a));
+	out["body_b"] = box3d_node_object<Box3DBody>(b3Body_GetUserData(body_b));
 	out["shape_a"] = shape_node_from(data.shapeIdA);
 	out["shape_b"] = shape_node_from(data.shapeIdB);
 	out["manifold_count"] = data.manifoldCount;
@@ -1733,9 +1918,7 @@ Dictionary Box3DWorld::shape_cast_sphere(const Vector3 &p_from, const Vector3 &p
 	proxy.count = 1;
 	proxy.radius = (float)p_radius;
 	b3Vec3 translation = to_b3(p_to - p_from);
-	b3QueryFilter filter = b3DefaultQueryFilter();
-	filter.maskBits = p_mask;
-	filter.categoryBits = p_layer;
+	b3QueryFilter filter = to_world_query_filter(world_id, p_mask, p_layer);
 	CastContext ctx;
 	ctx.world = this;
 	last_query_stats = b3World_CastShape(world_id, to_b3_pos(p_from), &proxy, translation, filter, cast_result_cb, &ctx);

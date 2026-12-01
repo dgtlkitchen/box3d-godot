@@ -11,6 +11,7 @@
 #include "../shapes/box3d_sphere_shape_impl_3d.hpp"
 #include "../shapes/box3d_world_boundary_shape_impl_3d.hpp"
 #include "../spaces/box3d_space_3d.hpp"
+#include "box3d_user_data.h"
 
 #include <box3d/box3d.h>
 #include <box3d/collision.h>
@@ -23,7 +24,8 @@ b3ShapeDef make_shape_def(PhysicsServer3D::ShapeType p_type, uint32_t p_layer, u
 		(p_type == PhysicsServer3D::SHAPE_CONCAVE_POLYGON || p_type == PhysicsServer3D::SHAPE_HEIGHTMAP);
 
 	b3ShapeDef def = b3DefaultShapeDef();
-	def.userData = p_user_data;
+	// Tagged: the world may be shared with the Box3D* nodes (box3d_user_data.h, WP-1025).
+	def.userData = box3d_server_user_data(p_user_data);
 	def.filter = godot_to_b3_filter(p_layer, p_mask);
 	def.isSensor = p_is_sensor;
 	// A concave shape may be a sensor, but never a sensor visitor (Box3D can't proxy it).
@@ -601,7 +603,7 @@ void Box3DShapedObjectImpl3D::_create_heightmap_instance(Box3DShapeInstance3D& p
 	body_def.rotation = pose.q;
 	// Every query, contact and event resolves its object through the body's user data,
 	// so the hidden body reports the owner (its RID, instance id and shape index).
-	body_def.userData = static_cast<Box3DShapedObjectImpl3D*>(this);
+	body_def.userData = box3d_server_user_data(static_cast<Box3DShapedObjectImpl3D*>(this));
 	body_def.isAwake = true;
 	const b3BodyId aux = b3CreateBody(space->get_world_id(), &body_def);
 	ERR_FAIL_COND(!b3Body_IsValid(aux));

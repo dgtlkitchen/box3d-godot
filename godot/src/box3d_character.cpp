@@ -6,6 +6,7 @@
 #include "box3d_body.h"
 #include "box3d_collision_shape.h"
 #include "box3d_conversions.h"
+#include "box3d_user_data.h"
 #include "box3d_world.h"
 
 #include <godot_cpp/core/class_db.hpp>
@@ -62,7 +63,7 @@ const char *META_CAN_PUSH = "mover_can_push";
 // mover_can_push, the shape's node first and then its body, as for the other
 // keys. Absent everywhere means the mover may push.
 bool mover_can_push(b3ShapeId p_shape, Box3DBody *p_body) {
-	Object *shape_node = b3Shape_IsValid(p_shape) ? static_cast<Object *>((Box3DCollisionShape *)b3Shape_GetUserData(p_shape)) : nullptr;
+	Object *shape_node = b3Shape_IsValid(p_shape) ? static_cast<Object *>(box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(p_shape))) : nullptr;
 	if (shape_node != nullptr && shape_node->has_meta(META_CAN_PUSH)) {
 		return (bool)shape_node->get_meta(META_CAN_PUSH);
 	}
@@ -119,7 +120,7 @@ struct MoverContext {
 		bool clip_set = false;
 		// The shape's own node wins over the body's, as upstream's per-shape
 		// user data wins over anything scene-wide.
-		read_mover_meta(static_cast<Object *>((Box3DCollisionShape *)b3Shape_GetUserData(p_shape)),
+		read_mover_meta(static_cast<Object *>(box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(p_shape))),
 				settings, push_set, clip_set);
 		Box3DBody *body = world != nullptr ? world->body_from_shape(p_shape) : nullptr;
 		read_mover_meta(static_cast<Object *>(body), settings, push_set, clip_set);
@@ -573,7 +574,7 @@ Array Box3DCharacterBody::collide_with_body_at(Box3DBody *p_body, const Transfor
 		entry["position"] = to_gd_pos(b3OffsetPos(origin, results[i].result.point));
 		entry["collider"] = static_cast<Object *>(p_body);
 		// Null for a body's own shape_type shape, matching the world's events.
-		entry["shape"] = (Object *)b3Shape_GetUserData(results[i].shapeId);
+		entry["shape"] = static_cast<Object *>(box3d_node_object<Box3DCollisionShape>(b3Shape_GetUserData(results[i].shapeId)));
 		out.push_back(entry);
 	}
 	return out;

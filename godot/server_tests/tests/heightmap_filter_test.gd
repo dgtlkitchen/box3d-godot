@@ -1,5 +1,8 @@
 extends SceneTree
 
+# WP-1025: the server steps a fixed 1/120 s per physics tick and the project runs at
+# 120 ticks per second, so every frame count is twice its upstream value (same time).
+
 # WP-1024: layers, masks, collision exceptions and disabled shape slots reach the hidden
 # body behind a height map. Four flat maps (height 1, span -4..4), each tried twice: a
 # first ball while the map should be ignored, then, after a live change, a second ball
@@ -14,8 +17,8 @@ extends SceneTree
 # the map's layer, finds nothing.
 
 const Common := preload("res://tests/heightmap_common.gd")
-const CHANGE_FRAME: int = 90
-const END_FRAME: int = 220
+const CHANGE_FRAME: int = 180
+const END_FRAME: int = 440
 
 var frame: int = 0
 var failures: int = 0
@@ -88,7 +91,7 @@ func _physics_process(_delta: float) -> bool:
 		released.add_collision_exception_with(exception_map)
 		second["exception"] = released
 		second["disabled"] = Common.ball(root, Vector3(61, 2, 1), 0.3)
-	if frame == CHANGE_FRAME + 10:
+	if frame == CHANGE_FRAME + 20:
 		_check(
 			"exception: the released ball is still above the map", released.global_position.y > 1.5
 		)

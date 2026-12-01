@@ -50,9 +50,10 @@ Ported to this fork's Box3D (upstream `f36d061`, newer than godot-box3d's
   for `b3Transform` (it came through the precompiled header before).
 - **Formatting.** godot-box3d's [`.clang-format`](.clang-format) is kept here,
   and every file was formatted with it (clang-format 23).
-- **Unchanged on purpose:** `Box3DPhysicsServer3D::_step()` still passes
-  Godot's delta to `b3World_Step` with godot-box3d's sub-step count. The fixed
-  step and a world shared with `Box3DWorld` are later work.
+- **Changed by WP-1025:** the fixed step, the settings of physics spec §4, a
+  fixed iteration order, the `run_on_separate_thread` check and the world shared
+  with `Box3DWorld`. See [Stepping](#stepping-wp-1025) and
+  [One world with the Box3D* nodes](#one-world-with-the-box3d-nodes-wp-1025).
 
 ## Build
 
@@ -77,22 +78,180 @@ Box3D's test `(a.category & b.mask) && (b.category & a.mask)` then reduces to
 `categoryBits = mask << 32`, `maskBits = mask`, which matches a target whose
 layer meets the query mask. All 64 bits are used.
 
-**Clash with the `Box3D*` nodes.** `Box3DBody` uses the two halves differently:
-`categoryBits = (collision_layer_high << 32) | collision_layer` and
-`maskBits = (collision_mask_high << 32) | collision_mask` (Box3D's both-masks
-rule over 64 layers). Today the two never meet, because the server's spaces and
-`Box3DWorld` are separate Box3D worlds. Once a `Box3DWorld` joins a server
-space, a node body and a server object collide only when the node's mask meets
-the server object's layer **and** the server object's mask meets the node's
-layer, and a node's `_high` bits are read as the server object's mask or layer.
-That has to be settled before the world is shared. The same goes for the
-world-level hooks: server shapes leave `groupIndex` at 0, but a world's custom
-filter and contact callbacks (`Box3DContactRules`, mbnb's contact filter) apply
-to every shape in that world, so once the world is shared they reach server
-shapes too. In the other direction, each server space now installs Box3D's
-world custom-filter callback (it applies collision exceptions to hidden
-height-map bodies, see below), and a Box3D world holds only one such callback,
-so the node binding's custom filtering would compete for it in a shared world.
+Node shapes in a shared world use the same packing; see
+[One world with the Box3D* nodes](#one-world-with-the-box3d-nodes-wp-1025).
+
+## Stepping (WP-1025)
+
+- **One fixed step per tick (TR-10, physics spec §4).** `_step()` ignores the
+  delta Godot passes (it carries the tick rate and the time scale) and steps every
+  active space once by `BOX3D_FIXED_STEP` = 1/120 s (`misc/box3d_globals.hpp`). At
+  30 ticks per second (the TimeDirector's 0.25x) each tick is still one step of
+  1/120 s. A script that moves a kinematic body by `speed * delta` therefore moves
+  it 4x too far per step in slow motion; simulation code uses the fixed step.
+- **Sub-steps and workers (W6).** `physics/box3d/substep_count` (default 2, a
+  240 Hz solver) is read once. `physics/box3d/worker_count` (default 0 = physics
+  spec §4: `max(1, logical cores - 2)`) is read when a space is created, so two
+  `World3D`s can run with different counts. godot-box3d's fixed 4 sub-steps and
+  its performance-core count are gone (`misc/box3d_cpu_topology.cpp` is no longer
+  called). `SPACE_PARAM_SOLVER_ITERATIONS` reports the sub-step count.
+- **Step control per space (W5).** The server singleton has four extra methods,
+  callable from GDScript on `PhysicsServer3D` (for example a TimeDirector autoload
+  passing `get_viewport().world_3d.space`):
+
+  | Call | What it does |
+  |---|---|
+  | `space_set_step_held(space, held)` | A held space takes no automatic step. It stays active: its copy-back to nodes runs and its queries work. Releasing the hold takes no catch-up step; the space steps again from the next tick. |
+  | `space_is_step_held(space)` | Whether the space is held. |
+  | `space_step_ticks(space, n)` | Steps the space n times by the fixed step at once, each step followed by that space's copy-back (body state sync, `_integrate_forces`, `Area3D` events; `Box3DWorld` nodes are updated inside the step). Returns the number of steps taken (n; 0 for n <= 0 or when the server refuses to step). |
+  | `space_get_step_count(space)` | Steps the space has taken since it was created, automatic and manual. |
+
+  `space_step_ticks()` is refused with one error, and returns 0, inside the server's
+  own step or flush: from a body's `_integrate_forces` or state callback, an
+  `Area3D` monitor callback, or a `Box3DWorld` signal. It runs synchronously, so it
+  works from `_physics_process` and from idle code; called from `_physics_process`
+  on a space that is not held, that tick's automatic step still follows, so a
+  script that drives a space by hand holds it first. The manual path calls the same
+  space step as the automatic one, so the order of each step and its independence
+  of the worker count are the same.
+
+  **One body callback per step.** A space's body callbacks (force integration and
+  state sync, which is where `RigidBody3D` calls `_integrate_forces` and takes its
+  new pose) run only in the first copy-back after a step, plus once in the first
+  copy-back after the space is created (it prepares the first step). A copy-back
+  with no step before it drains `Area3D` events only. So each step is preceded by
+  exactly one `_integrate_forces`, and a force applied there acts on exactly one
+  step, in every case:
+  - automatic steps at any tick rate (120 or 30 ticks per second): the callbacks
+    run in each tick's `_flush_queries()`, after the previous tick's step;
+  - held, with `space_step_ticks(space, 1)` on every tick or every few ticks: they
+    run inside each manual call, right after its step; the next ticks'
+    `_flush_queries()` run none until the space steps again;
+  - `space_step_ticks(space, n)`: they run after each of the n steps.
+
+  Forces applied from outside a callback (from `_physics_process`, for example
+  `RigidBody3D.apply_central_force()`) build up until the next step uses them and
+  are then cleared: during a hold, a force applied on each of k ticks acts on the
+  next step k times over. A driver that holds a space applies forces from
+  `_integrate_forces` or once per step. `PhysicsServer3D.space_set_active(space, false)`
+  is not a hold: an inactive space is also skipped by `_flush_queries()`, so its
+  nodes would stop following. The server as a whole stops with `set_active(false)`
+  (Godot calls it when the `SceneTree` pauses).
+- **`physics/3d/run_on_separate_thread` must be off (W4).** `_init()` checks it;
+  when it is on the server prints one error ("Box3D Physics:
+  physics/3d/run_on_separate_thread must be off ...") and never steps.
+- **Tick order (W3).** One Godot physics tick on the main thread:
+  1. `_sync()` (nothing), then `_flush_queries()`, the copy-back of the step that
+     ended the previous tick: for each active space in RID order, if it stepped
+     since its last copy-back, the bodies' force-integration and state-sync
+     callbacks (a `RigidBody3D` node takes the pose of that step) in body RID
+     order; then the `Area3D` monitor callbacks in Box3D's event order.
+  2. The `SceneTree`'s `physics_frame` signal and every `_physics_process`, by
+     `process_physics_priority`, then tree order. Manual `space_step_ticks()` calls
+     made here step and copy back at once.
+  3. `_end_sync()`, then `_step()`: for each active space that is not held, in RID
+     order: the default area's gravity; area overrides and the server bodies'
+     `pre_step()` in body RID order; each joined `Box3DWorld`'s `space_pre_step()`
+     (its kinematic targets) in join order; `b3World_Step(1/120, sub-steps)`; the
+     server reads its move and sensor events and caches contacts (body RID order);
+     each joined `Box3DWorld`'s `space_post_step()` writes its node transforms and
+     emits its contact, sensor, joint and sleep signals.
+
+  So `RigidBody3D` and `Area3D` results of a tick's step reach their nodes at the
+  start of the next tick (step 1), `Box3D*` node results and signals during the
+  step itself (after every `_physics_process`), and a script sees a step's results
+  in the next tick's `_physics_process`. The events of a step (Box3D's contact,
+  sensor, body and joint event arrays) are readable from the end of that step until
+  the next step of the same space begins, so a reader in the next tick's
+  `_physics_process` (or right after a `space_step_ticks(space, 1)`) sees exactly
+  one step's events. With `space_step_ticks(space, n > 1)` only the last step's
+  events remain readable afterwards.
+- **What decides the order bodies and shapes reach Box3D (W4).** Box3D's results
+  depend only on the order of its API calls, never on the worker count. Godot
+  creates server bodies, shapes and joints as nodes enter the tree, so scene-tree
+  order decides creation order; `Box3D*` nodes create theirs the same way, in tree
+  order under their `Box3DWorld`. Every walk the server does over its own objects
+  is in RID order (`std::map` keyed by RID id: spaces, bodies, areas, bodies with
+  collision exceptions); RID ids are handed out in creation order. godot-box3d
+  walked godot-cpp `HashSet`s, which iterate in insertion order but move the last
+  element into an erased slot, so their order was reproducible for the same call
+  sequence but depended on removals; RID order states it outright. `server_tests/tests/worker_determinism_test.gd` runs one mixed scene
+  four times side by side (1, 1, n, n workers) and compares a per-tick checksum of
+  every body's transform; its "stream digest" line is the same in every process.
+
+## One world with the Box3D* nodes (WP-1025)
+
+When Box3D is the physics engine, a `Box3DWorld` does not create a `b3World`: it
+joins the server space of its viewport (`get_world_3d().space`) when it enters the
+tree, and leaves it (without destroying it) when it exits. Every `Box3DWorld` in a
+viewport joins the same space; each handles only its own bodies. Under another
+engine nothing changes: the node creates its own world as before.
+
+- **The step is the server's.** `Box3DWorld.step()` does nothing and warns once;
+  `auto_step` does nothing. The node's world-level solver settings (contact
+  tuning, recycle distance, warm starting, continuous, maximum speed, sleep,
+  hit-event and restitution settings, isotropic tolerance) are applied to the
+  shared world when it joins; with two nodes, the last to join wins. Gravity comes
+  from the space's default area, and the worker and sub-step counts from the
+  settings above; the node's `gravity`, `worker_count`, `substep_count`,
+  `async_step` and capacities do not apply.
+- **User data (`../box3d_user_data.h`).** Box3D keeps one `void *userData` per
+  body, shape and joint, and both sides read it back from events, contacts and
+  queries. The server stores its pointers with bit 0 set, the nodes store theirs
+  untagged, and every read goes through `box3d_server_object<T>()` or
+  `box3d_node_object<T>()`, which return null for the other side. A space tags its
+  `b3World`'s user data too, so `Box3DWorld::is_server_world()` can tell a shared
+  world from a node's own.
+- **What each side sees of the other.** A node raycast, cast or overlap that hits
+  a server body reports no collider (`collider` is absent or null, like "the
+  static world"). Godot rays, shape queries, `Area3D` and `body_test_motion` do
+  not see node bodies. `RigidBody3D` contact reports list no node bodies, and a
+  node body's contact signals name no server body. The two still collide. A `Box3DWorld`'s world-level `contact_began`,
+  `contact_ended` and `contact_hit` signals cover only pairs with at least one of
+  its own bodies (the other side may be a server body, reported as null); pairs of
+  two server bodies, or of another `Box3DWorld`'s bodies, are not reported.
+- **Collision layers (W8, TR-11).** The rule between a node shape and a server
+  shape is Godot's: either mask holds the other's layer. Between two node shapes
+  it stays Box3D's: both masks must hold the other's layer, as in a world of the
+  node's own (physics spec §5's one-sided pair, `skater_ragdoll` / `rider_proxy`,
+  still does not collide). How:
+  - In a shared world a node shape's 32-bit layer and mask are packed exactly
+    like a server shape's (`categoryBits = layer | mask << 32`, `maskBits = mask |
+    layer << 32`, `Box3DWorld::to_world_filter`), so Box3D's bit test gives the
+    either-mask rule for every pair.
+  - Every node shape in a shared world enables custom filtering, and the space's
+    filter vetoes a node–node pair unless both masks hold the other's layer (the
+    low halves of the packed bits are the node's own layer and mask). A shared
+    positive `collision_group` still collides, as in `b3ShouldShapesCollide`.
+  - `collision_layer_high` / `collision_mask_high` cannot be carried (all 64 bits
+    are used) and warn once if a high layer is set.
+  - Node queries keep the low 32 bits of their mask and layer, which gives the old
+    node-query result on packed node shapes, and "server layer in the query mask
+    and server mask in the query layer" on server shapes.
+  - `Box3DCharacterBody`'s mover queries keep their own filter: against a server
+    shape they need both masks.
+- **Box3D's one custom-filter slot (W8).** The space owns it
+  (`Box3DSpace3D::shared_filter`) and routes each pair: two server objects get the
+  collision exceptions of hidden height-map bodies; a pair with a node shape gets
+  the node rule above and then the node binding's filter, which
+  `Box3DContactRules` installs through `Box3DWorld::set_world_custom_filter()`
+  instead of the world slot. Because every node shape enables custom filtering in
+  a shared world, a no-collide rule of `Box3DContactRules` applies to every pair of
+  its two materials, whether or not a shape opted in. Pre-solve, friction and
+  restitution callbacks stay world-wide: a rules table's mixing reaches server
+  contacts too.
+- **Not covered by a test:** contact rules in a
+  shared world, joints between a node body and a server body (there is no API for
+  them), and `Box3DCollisionShape.get_filter()`, which reports the packed halves
+  in a shared world.
+
+The tests are `server_tests/tests/shared_world_test.gd` (resting both ways, the
+layer rules, queries, the ignored step, two `Box3DWorld`s and their contact
+signals), `fixed_step_test.gd` (one step per tick, hold, step n),
+`force_integration_test.gd` (one `_integrate_forces` per step for every driver),
+`step_reentry_test.gd` and `worker_determinism_test.gd`. The server tests' project runs at 120 physics ticks
+per second; six upstream tests count frames and now count twice as many (same
+simulated time), each marked with a WP-1025 comment.
 
 ## Height maps: one hidden static body per attachment
 
@@ -173,5 +332,6 @@ shapes must be convex; friction combines as `sqrt(a * b)` and restitution as
 
 [`../../server_tests/`](../../server_tests) is a headless Godot project with
 `physics/3d/physics_engine = "Box3D Physics"`. It holds godot-box3d's 35 tests
-plus `stock_nodes_test.gd` and the `heightmap_*_test.gd` files (see above). In the mbnb repo they run with
+plus `stock_nodes_test.gd`, the `heightmap_*_test.gd` files and the WP-1025 tests
+(see above). In the mbnb repo they run with
 `tools/dev/locked.py godot -- python3 native/tests/run_server_tests.py`.

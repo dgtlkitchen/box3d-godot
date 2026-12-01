@@ -11,6 +11,7 @@
 #include "../shapes/box3d_shape_impl_3d.hpp"
 #include "box3d_query_filter_3d.hpp"
 #include "box3d_space_3d.hpp"
+#include "box3d_user_data.h"
 
 #include <box3d/box3d.h>
 #include <box3d/collision.h>
@@ -27,7 +28,8 @@ struct OverlapContext {
 };
 
 bool should_report(void* p_user_data, const Box3DQueryFilter3D& p_filter, Box3DShapedObjectImpl3D*& r_object) {
-	auto* object = static_cast<Box3DShapedObjectImpl3D*>(p_user_data);
+	// Null for a Box3D* node body in a shared world (WP-1025): Godot queries do not see those.
+	auto* object = box3d_server_object<Box3DShapedObjectImpl3D>(p_user_data);
 	if (object == nullptr) {
 		return false;
 	}
@@ -393,7 +395,7 @@ bool Box3DPhysicsDirectSpaceState3D::_intersect_ray(const Vector3& p_from, const
 	}
 
 	const b3BodyId body_id = b3Shape_GetBody(context.shape_id);
-	auto* object = static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(body_id));
+	auto* object = box3d_server_object<Box3DShapedObjectImpl3D>(b3Body_GetUserData(body_id));
 	if (object == nullptr) {
 		return false;
 	}
@@ -658,8 +660,8 @@ bool Box3DPhysicsDirectSpaceState3D::test_body_motion(Box3DShapedObjectImpl3D& p
 				}
 				const Vector3 normal = ray->get_slide_on_slope() ? surface_normal : -ray_direction;
 				const real_t depth = ray->get_slide_on_slope() ? penetration * facing : penetration;
-				auto* object = dynamic_cast<Box3DBodyImpl3D*>(
-					static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(b3Shape_GetBody(ray_context.shape_id))));
+				auto* object = dynamic_cast<Box3DBodyImpl3D*>(box3d_server_object<Box3DShapedObjectImpl3D>(
+					b3Body_GetUserData(b3Shape_GetBody(ray_context.shape_id))));
 				if (object != nullptr) {
 					append_recovery_plane(planes, normal, depth, *object);
 					MotionCollisionData collision;

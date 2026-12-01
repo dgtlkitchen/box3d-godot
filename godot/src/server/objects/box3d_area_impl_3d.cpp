@@ -1,6 +1,7 @@
 #include "box3d_area_impl_3d.hpp"
 
 #include "../misc/type_conversions.hpp"
+#include "box3d_user_data.h"
 
 #include <box3d/box3d.h>
 
@@ -10,7 +11,8 @@ b3BodyId Box3DAreaImpl3D::_create_body_id(b3WorldId p_world_id) {
 	def.type = b3_kinematicBody;
 	def.position = t.p;
 	def.rotation = t.q;
-	def.userData = this;
+	// Tagged: the world may be shared with the Box3D* nodes (box3d_user_data.h, WP-1025).
+	def.userData = box3d_server_user_data(static_cast<Box3DShapedObjectImpl3D*>(this));
 	def.isAwake = true;
 	def.isEnabled = true;
 	return b3CreateBody(p_world_id, &def);

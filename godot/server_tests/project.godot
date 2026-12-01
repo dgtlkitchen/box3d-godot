@@ -12,4 +12,7 @@ config/features=PackedStringArray("4.7")
 
 [physics]
 
+; The game's tick (physics spec §4): the server steps 1/120 s per physics tick
+; whatever the tick rate (WP-1025), so the tests count ticks at the game's rate.
+common/physics_ticks_per_second=120
 3d/physics_engine="Box3D Physics"

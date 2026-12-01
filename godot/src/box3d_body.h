@@ -567,6 +567,10 @@ public:
 	// The Box3DWorld node simulating this body, confirmed through
 	// b3Body_GetWorld rather than just handed back from the node's own cache.
 	Box3DWorld *get_world() const;
+	// The Box3DWorld node this body joined (the cached pointer, no Box3D call): a
+	// world shared with the physics server holds the bodies of every Box3DWorld in
+	// the viewport, and each world handles only its own (WP-1025).
+	Box3DWorld *get_owner_world() const { return world; }
 	// What this body is touching right now, without waiting for a contact event
 	// edge. One Dictionary per touching contact; see the .cpp for the keys.
 	Array get_contacts() const;

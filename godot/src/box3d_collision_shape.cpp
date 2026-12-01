@@ -5,6 +5,7 @@
 
 #include "box3d_body.h"
 #include "box3d_conversions.h"
+#include "box3d_user_data.h"
 #include "box3d_world.h"
 
 #include <godot_cpp/classes/engine.hpp>
@@ -115,7 +116,9 @@ void Box3DCollisionShape::apply_filter_override() {
 	if (!filter_override || !shape_live()) {
 		return;
 	}
-	b3Shape_SetFilter(shape_id, make_filter(), filter_invoke_contacts);
+	// Packed for a world shared with the physics server (WP-1025).
+	b3Shape_SetFilter(shape_id, Box3DWorld::to_world_filter(b3Shape_GetWorld(shape_id), make_filter()),
+			filter_invoke_contacts);
 }
 
 bool Box3DCollisionShape::is_shape_valid() const {
@@ -177,7 +180,7 @@ Box3DBody *Box3DCollisionShape::get_body() const {
 		return nullptr;
 	}
 	// b3BodyDef.userData is the Box3DBody, set at creation.
-	return (Box3DBody *)b3Body_GetUserData(owner_body);
+	return box3d_node_object<Box3DBody>(b3Body_GetUserData(owner_body));
 }
 
 Array Box3DCollisionShape::get_contacts() const {

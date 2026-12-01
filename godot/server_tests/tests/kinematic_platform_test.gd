@@ -1,5 +1,8 @@
 extends SceneTree
 
+# WP-1025: the server steps a fixed 1/120 s per physics tick and the project runs at
+# 120 ticks per second, so every frame count is twice its upstream value (same time).
+
 class MovingPlatform extends AnimatableBody3D:
 	var moving := false
 	var speed := 0.6
@@ -39,7 +42,7 @@ func _run() -> void:
 	await physics_frame
 	await physics_frame
 	platform.moving = true
-	for frame in 120:
+	for frame in 240:
 		character.velocity = Vector3(0, -1, 0)
 		character.move_and_slide()
 		await physics_frame
@@ -53,7 +56,7 @@ func _run() -> void:
 	await physics_frame
 	await physics_frame
 	var stopped := platform.position
-	for frame in 30:
+	for frame in 60:
 		character.velocity = Vector3(0, -1, 0)
 		character.move_and_slide()
 		await physics_frame
@@ -62,7 +65,7 @@ func _run() -> void:
 	platform.speed = 0.02
 	platform.angular_speed = 0.2
 	platform.moving = true
-	for frame in 60:
+	for frame in 120:
 		character.velocity = Vector3(0, -1, 0)
 		character.move_and_slide()
 		await physics_frame

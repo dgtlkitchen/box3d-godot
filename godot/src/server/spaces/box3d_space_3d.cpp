@@ -8,40 +8,90 @@
 #include "../objects/box3d_shaped_object_impl_3d.hpp"
 #include "../servers/box3d_physics_server_3d.hpp"
 #include "box3d_physics_direct_space_state_3d.hpp"
+#include "box3d_user_data.h"
 
 #include <box3d/box3d.h>
 
-namespace {
-constexpr int SUB_STEP_COUNT = 4;
+#include <algorithm>
 
+namespace {
 // Collision exceptions are Box3D filter joints between the two owner bodies, which do not
 // reach a hidden height-map body (WP-1024). Height-map shapes enable custom filtering, so
 // Box3D asks here before pairing them; the exception maps are only written between steps.
-bool exception_filter(b3ShapeId p_shape_a, b3ShapeId p_shape_b, void* p_context) {
-	auto* object_a = static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(b3Shape_GetBody(p_shape_a)));
-	auto* object_b = static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(b3Shape_GetBody(p_shape_b)));
-	auto* body_a = dynamic_cast<Box3DBodyImpl3D*>(object_a);
-	auto* body_b = dynamic_cast<Box3DBodyImpl3D*>(object_b);
+bool exception_filter(Box3DShapedObjectImpl3D* p_object_a, Box3DShapedObjectImpl3D* p_object_b) {
+	auto* body_a = dynamic_cast<Box3DBodyImpl3D*>(p_object_a);
+	auto* body_b = dynamic_cast<Box3DBodyImpl3D*>(p_object_b);
 	if (body_a == nullptr || body_b == nullptr) {
 		return true;
 	}
 	return !body_a->get_collision_exceptions().has(body_b->get_rid()) &&
 		   !body_b->get_collision_exceptions().has(body_a->get_rid());
 }
+
+// Box3D's own rule over the 32-bit layer and mask a node shape carries in its low halves
+// (see Box3DWorld::to_shared_filter): both masks must hold the other layer.
+bool node_layers_collide(const b3Filter& p_a, const b3Filter& p_b) {
+	const uint64_t low = 0xFFFFFFFFull;
+	return ((p_a.categoryBits & low) & (p_b.maskBits & low)) != 0 &&
+		   ((p_b.categoryBits & low) & (p_a.maskBits & low)) != 0;
+}
 } // namespace
+
+// The one custom filter of a space's b3World (Box3D holds a single slot per world). Box3D
+// calls it only for a pair that already passed the filter bits and where at least one
+// shape enabled custom filtering: server height-map shapes, and every Box3D* node shape in
+// a shared world (WP-1025). It routes by owner:
+// - two server objects: the collision exceptions of hidden height-map bodies (WP-1024);
+// - two node shapes: Box3D's both-masks rule on the node layers, exactly as in a world of
+//   their own, then the node binding's filter (Box3DContactRules) if one is installed;
+// - one of each: Godot's either-mask rule already decided it through the bits; only the
+//   node binding's filter is asked.
+bool Box3DSpace3D::shared_filter(b3ShapeId p_shape_a, b3ShapeId p_shape_b, void* p_context) {
+	auto* space = static_cast<Box3DSpace3D*>(p_context);
+	void* data_a = b3Body_GetUserData(b3Shape_GetBody(p_shape_a));
+	void* data_b = b3Body_GetUserData(b3Shape_GetBody(p_shape_b));
+	auto* object_a = box3d_server_object<Box3DShapedObjectImpl3D>(data_a);
+	auto* object_b = box3d_server_object<Box3DShapedObjectImpl3D>(data_b);
+	if (object_a != nullptr && object_b != nullptr) {
+		return exception_filter(object_a, object_b);
+	}
+	if (object_a == nullptr && object_b == nullptr) {
+		const b3Filter filter_a = b3Shape_GetFilter(p_shape_a);
+		const b3Filter filter_b = b3Shape_GetFilter(p_shape_b);
+		// A shared positive group collides whatever the bits say (b3ShouldShapesCollide).
+		const bool same_positive_group = filter_a.groupIndex == filter_b.groupIndex && filter_a.groupIndex > 0;
+		if (!same_positive_group && !node_layers_collide(filter_a, filter_b)) {
+			return false;
+		}
+	}
+	if (space->node_filter != nullptr) {
+		return space->node_filter(p_shape_a, p_shape_b, space->node_filter_context);
+	}
+	return true;
+}
 
 Box3DSpace3D::Box3DSpace3D() {
 	b3WorldDef def = b3DefaultWorldDef();
-	// With no task callbacks set, any count above 1 engages Box3D's internal scheduler.
+	// Physics spec §4: the worker count comes from physics/box3d/worker_count, read when
+	// the space is created. With no task callbacks set, any count above 1 engages Box3D's
+	// internal scheduler; Box3D's results do not depend on the count.
 	def.workerCount = box3d_worker_count();
 	world_id = b3CreateWorld(&def);
-	b3World_SetCustomFilterCallback(world_id, &exception_filter, nullptr);
+	b3World_SetCustomFilterCallback(world_id, &Box3DSpace3D::shared_filter, this);
+	// Tagged, so a Box3DWorld node can tell a server world from its own (WP-1025).
+	b3World_SetUserData(world_id, box3d_server_user_data(this));
 
 	direct_state = memnew(Box3DPhysicsDirectSpaceState3D);
 	direct_state->set_space(this);
 }
 
 Box3DSpace3D::~Box3DSpace3D() {
+	// Copy first: a listener detaches itself from inside the call.
+	const std::vector<Box3DSpaceListener*> leaving = listeners;
+	for (Box3DSpaceListener* listener : leaving) {
+		listener->space_destroyed();
+	}
+	listeners.clear();
 	if (direct_state != nullptr) {
 		memdelete(direct_state);
 		direct_state = nullptr;
@@ -69,7 +119,7 @@ double Box3DSpace3D::get_param(PhysicsServer3D::SpaceParameter p_param) const {
 	case PhysicsServer3D::SPACE_PARAM_BODY_TIME_TO_SLEEP:
 		return 0.5;
 	case PhysicsServer3D::SPACE_PARAM_SOLVER_ITERATIONS:
-		return SUB_STEP_COUNT;
+		return box3d_substep_count();
 	default:
 		return 0.0;
 	}
@@ -90,6 +140,37 @@ void Box3DSpace3D::set_default_area(Box3DAreaImpl3D* p_area) {
 	default_area = p_area;
 }
 
+void Box3DSpace3D::register_body(Box3DBodyImpl3D* p_body) {
+	bodies[p_body->get_rid().get_id()] = p_body;
+}
+
+void Box3DSpace3D::unregister_body(Box3DBodyImpl3D* p_body) {
+	bodies.erase(p_body->get_rid().get_id());
+}
+
+void Box3DSpace3D::register_area(Box3DAreaImpl3D* p_area) {
+	areas[p_area->get_rid().get_id()] = p_area;
+}
+
+void Box3DSpace3D::unregister_area(Box3DAreaImpl3D* p_area) {
+	areas.erase(p_area->get_rid().get_id());
+}
+
+void Box3DSpace3D::add_listener(Box3DSpaceListener* p_listener) {
+	if (p_listener != nullptr && std::find(listeners.begin(), listeners.end(), p_listener) == listeners.end()) {
+		listeners.push_back(p_listener);
+	}
+}
+
+void Box3DSpace3D::remove_listener(Box3DSpaceListener* p_listener) {
+	listeners.erase(std::remove(listeners.begin(), listeners.end(), p_listener), listeners.end());
+}
+
+void Box3DSpace3D::set_node_filter(b3CustomFilterFcn* p_filter, void* p_context) {
+	node_filter = p_filter;
+	node_filter_context = p_filter != nullptr ? p_context : nullptr;
+}
+
 void Box3DSpace3D::step(float p_step) {
 	last_step = p_step;
 
@@ -99,17 +180,26 @@ void Box3DSpace3D::step(float p_step) {
 
 	_apply_area_overrides();
 
-	for (Box3DBodyImpl3D* body : bodies) {
-		body->pre_step();
+	for (const auto& entry : bodies) {
+		entry.second->pre_step();
 	}
 
-	b3World_Step(world_id, p_step, SUB_STEP_COUNT);
+	// Copies: a listener may leave (its node freed) while another one runs.
+	const std::vector<Box3DSpaceListener*> pre = listeners;
+	for (Box3DSpaceListener* listener : pre) {
+		listener->space_pre_step(p_step);
+	}
+
+	b3World_Step(world_id, p_step, box3d_substep_count());
+	step_count++;
+	stepped_since_flush = true;
 
 	_pull_body_events();
 	_pull_sensor_events();
 
 	// Manifold pointers are only valid until the next step, so cache contacts now.
-	for (Box3DBodyImpl3D* body : bodies) {
+	for (const auto& entry : bodies) {
+		Box3DBodyImpl3D* body = entry.second;
 		if (body->get_mode() == PhysicsServer3D::BODY_MODE_KINEMATIC) {
 			// Snap hidden height-map bodies onto the owner's new pose for the queries
 			// that run before the next step.
@@ -118,9 +208,13 @@ void Box3DSpace3D::step(float p_step) {
 		body->refresh_contacts();
 	}
 
-	// Drained only so Box3D's per-step event bookkeeping stays consistent; joint events are unused.
-	b3World_GetContactEvents(world_id);
-	b3World_GetJointEvents(world_id);
+	// The nodes read the same event arrays; they are valid until the next step.
+	const std::vector<Box3DSpaceListener*> post = listeners;
+	for (Box3DSpaceListener* listener : post) {
+		if (std::find(listeners.begin(), listeners.end(), listener) != listeners.end()) {
+			listener->space_post_step(p_step);
+		}
+	}
 }
 
 // Godot walks areas highest priority first, so a REPLACE there wins; ties stay stable.
@@ -137,7 +231,8 @@ Box3DSpace3D::AreaOverrides Box3DSpace3D::compute_area_overrides(Box3DBodyImpl3D
 	AreaOverrides result;
 
 	LocalVector<Box3DAreaImpl3D*> overlapping;
-	for (Box3DAreaImpl3D* area : areas) {
+	for (const auto& entry : areas) {
+		Box3DAreaImpl3D* area = entry.second;
 		if (area->get_gravity_mode() == PhysicsServer3D::AREA_SPACE_OVERRIDE_DISABLED &&
 			area->get_linear_damp_mode() == PhysicsServer3D::AREA_SPACE_OVERRIDE_DISABLED &&
 			area->get_angular_damp_mode() == PhysicsServer3D::AREA_SPACE_OVERRIDE_DISABLED) {
@@ -250,7 +345,8 @@ Box3DSpace3D::AreaOverrides Box3DSpace3D::compute_area_overrides(Box3DBodyImpl3D
 }
 
 void Box3DSpace3D::_apply_area_overrides() {
-	for (Box3DBodyImpl3D* body : bodies) {
+	for (const auto& entry : bodies) {
+		Box3DBodyImpl3D* body = entry.second;
 		if (!body->has_body_id() || body->is_omitting_force_integration()) {
 			continue;
 		}
@@ -285,7 +381,8 @@ void Box3DSpace3D::_pull_body_events() {
 	const b3BodyEvents events = b3World_GetBodyEvents(world_id);
 	for (int i = 0; i < events.moveCount; i++) {
 		const b3BodyMoveEvent& event = events.moveEvents[i];
-		auto* body = dynamic_cast<Box3DBodyImpl3D*>(static_cast<Box3DShapedObjectImpl3D*>(event.userData));
+		// Null for a Box3D* node body in a shared world (WP-1025); the node reads its own.
+		auto* body = dynamic_cast<Box3DBodyImpl3D*>(box3d_server_object<Box3DShapedObjectImpl3D>(event.userData));
 		if (body == nullptr || !body->get_state_sync_callback().is_valid()) {
 			continue;
 		}
@@ -303,8 +400,11 @@ void Box3DSpace3D::_pull_sensor_events() {
 		}
 		const b3BodyId sensor_body_id = b3Shape_GetBody(event.sensorShapeId);
 		const b3BodyId visitor_body_id = b3Shape_GetBody(event.visitorShapeId);
-		auto* area = static_cast<Box3DAreaImpl3D*>(b3Body_GetUserData(sensor_body_id));
-		auto* other = static_cast<Box3DShapedObjectImpl3D*>(b3Body_GetUserData(visitor_body_id));
+		// A sensor of a Box3D* node, or a node body visiting an Area3D, is not the server's
+		// (WP-1025): Area3D does not report Box3D* node bodies.
+		auto* sensor_object = box3d_server_object<Box3DShapedObjectImpl3D>(b3Body_GetUserData(sensor_body_id));
+		auto* area = dynamic_cast<Box3DAreaImpl3D*>(sensor_object);
+		auto* other = box3d_server_object<Box3DShapedObjectImpl3D>(b3Body_GetUserData(visitor_body_id));
 		if (area == nullptr || other == nullptr || other == area) {
 			continue;
 		}
@@ -358,8 +458,8 @@ void Box3DSpace3D::_queue_area_event(const Box3DAreaImpl3D& p_area, const Sensor
 void Box3DSpace3D::_call_body_queries() {
 	LocalVector<RID> body_rids;
 	body_rids.reserve(bodies.size());
-	for (Box3DBodyImpl3D* body : bodies) {
-		body_rids.push_back(body->get_rid());
+	for (const auto& entry : bodies) {
+		body_rids.push_back(entry.second->get_rid());
 	}
 
 	// Callbacks may detach or free bodies, so re-resolve each RID instead of holding a
@@ -408,7 +508,13 @@ void Box3DSpace3D::_call_body_queries() {
 void Box3DSpace3D::flush_queries() {
 	flushing_queries = true;
 
-	_call_body_queries();
+	// Only the first flush after a step runs the body callbacks: a held space, or one
+	// stepped by hand inside a tick, must not integrate forces again on a tick with no
+	// step, or forces would pile up per Godot tick instead of per step.
+	if (stepped_since_flush) {
+		stepped_since_flush = false;
+		_call_body_queries();
+	}
 
 	for (const PendingAreaEvent& event : pending_area_events) {
 		Array arguments;

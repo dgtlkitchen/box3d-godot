@@ -1,5 +1,8 @@
 extends SceneTree
 
+# WP-1025: the server steps a fixed 1/120 s per physics tick and the project runs at
+# 120 ticks per second, so every frame count is twice its upstream value (same time).
+
 class CallbackBody:
 	extends RigidBody3D
 
@@ -73,14 +76,14 @@ func _run() -> void:
 	var detaching_body: DetachingBody = _make_body(DetachingBody.new(), Vector3(25, 2, 0)) as DetachingBody
 	detaching_body.custom_integrator = true
 
-	for frame in 60:
+	for frame in 120:
 		await physics_frame
 
 	_check(PhysicsServer3D.body_is_omitting_force_integration(omitted.get_rid()), "omit-force state round-trips through PhysicsServer3D")
 	_check(abs(omitted.global_position.y - 5.0) < 0.5, "custom integrator suppresses gravity and applied/constant forces")
 	_check(omitted.global_position.x > 1.0, "custom integrator suppresses configured damping")
-	_check(callback_body.callback_count >= 30 and callback_body.global_position.y > 3.0, "force-integration callback runs and controls velocity")
-	_check(builtin_body.callback_count >= 30 and builtin_body.global_position.y < 3.0, "state.integrate_forces opts back into built-in gravity")
+	_check(callback_body.callback_count >= 60 and callback_body.global_position.y > 3.0, "force-integration callback runs and controls velocity")
+	_check(builtin_body.callback_count >= 60 and builtin_body.global_position.y < 3.0, "state.integrate_forces opts back into built-in gravity")
 	_check(impulse_body.global_position.x > 15.5 and abs(impulse_body.global_position.y - 2.0) < 0.5, "custom integrator preserves impulses while omitting standard forces")
 	_check(standard_force_body.global_position.x > 21.0, "standard integration still applies transient and constant forces")
 	_check(detaching_body.detached and detaching_body.callback_count == 2, "integration callbacks can detach their body safely")
@@ -90,7 +93,7 @@ func _run() -> void:
 	omitted.linear_damp = 0.0
 	omitted.custom_integrator = false
 	_check(not PhysicsServer3D.body_is_omitting_force_integration(omitted.get_rid()), "omit-force state can be disabled")
-	for frame in 60:
+	for frame in 120:
 		await physics_frame
 	_check(omitted.global_position.y < 4.0, "disabling custom integration restores gravity")
 

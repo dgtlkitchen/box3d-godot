@@ -9,9 +9,11 @@ extends SceneTree
 #   2. RayCast3D and ShapeCast3D hit the static box.
 #   3. A CharacterBody3D walks up a 20 degree slope with move_and_slide().
 # Every check prints one line; the run ends with RESULT: PASS or RESULT: FAIL.
+# WP-1025: the server steps a fixed 1/120 s per physics tick and the project runs at
+# 120 ticks per second, so every frame count is twice its upstream value (same time).
 
-const SETTLE_FRAMES: int = 240
-const WALK_FRAMES: int = 120
+const SETTLE_FRAMES: int = 480
+const WALK_FRAMES: int = 240
 const SLOPE_DEGREES: float = 20.0
 
 var frame: int = 0
@@ -139,22 +141,22 @@ func _initialize() -> void:
 func _physics_process(delta: float) -> bool:
 	frame += 1
 
-	# Let the character settle onto the slope for 30 frames, then walk uphill.
+	# Let the character settle onto the slope for 60 frames, then walk uphill.
 	var gravity: float = float(ProjectSettings.get_setting("physics/3d/default_gravity"))
 	if not character.is_on_floor():
 		character.velocity.y -= gravity * delta
-	if frame == 30:
+	if frame == 60:
 		walk_start = character.global_position
-	if frame > 30 and frame <= 30 + WALK_FRAMES:
+	if frame > 60 and frame <= 60 + WALK_FRAMES:
 		character.velocity.x = 3.0
 		character.velocity.z = 0.0
 		if character.is_on_floor():
 			floor_frames += 1
-	elif frame > 30 + WALK_FRAMES:
+	elif frame > 60 + WALK_FRAMES:
 		character.velocity.x = 0.0
 	character.move_and_slide()
 
-	if frame == 30 + WALK_FRAMES:
+	if frame == 60 + WALK_FRAMES:
 		var walked: Vector3 = character.global_position - walk_start
 		print(
 			"Character walked ",

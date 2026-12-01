@@ -1,5 +1,8 @@
 extends SceneTree
 
+# WP-1025: the server steps a fixed 1/120 s per physics tick and the project runs at
+# 120 ticks per second, so every frame count is twice its upstream value (same time).
+
 var failures := 0
 
 
@@ -50,7 +53,7 @@ func _run() -> void:
 		fixtures.append({"body": character, "floor": floor_body, "kind": kind, "start": character.position.x, "grounded": 0})
 	await physics_frame
 	await physics_frame
-	for frame in 150:
+	for frame in 300:
 		for fixture in fixtures:
 			var character: CharacterBody3D = fixture.body
 			character.velocity = Vector3(1, -1, 0)
@@ -70,8 +73,8 @@ func _run() -> void:
 					_fail(fixture.kind + " returned an invalid movement contact")
 		await physics_frame
 	for fixture in fixtures:
-		if fixture.body.position.x - fixture.start < 0.5 or fixture.grounded < 145:
-			_fail("%s stalled or lost its grounded state (%d/150 frames)" % [fixture.kind, fixture.grounded])
+		if fixture.body.position.x - fixture.start < 0.5 or fixture.grounded < 290:
+			_fail("%s stalled or lost its grounded state (%d/300 frames)" % [fixture.kind, fixture.grounded])
 	if failures == 0:
 		print("RESULT: PASS - move_and_slide stays grounded while climbing slopes and crossing mesh/heightfield seams")
 	quit(1 if failures else 0)
