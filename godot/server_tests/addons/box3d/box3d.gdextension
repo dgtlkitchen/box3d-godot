@@ -1,0 +1,17 @@
+; The fork's library, loaded through the fork's own entry symbol. bin/ is not
+; committed: the test runner copies the built libraries in before each run.
+
+[configuration]
+
+entry_symbol = "box3d_library_init"
+compatibility_minimum = "4.6"
+reloadable = false
+
+[libraries]
+
+macos.debug = "res://addons/box3d/bin/libbox3d_godot.macos.template_debug.framework"
+macos.release = "res://addons/box3d/bin/libbox3d_godot.macos.template_release.framework"
+windows.debug.x86_64 = "res://addons/box3d/bin/libbox3d_godot.windows.template_debug.x86_64.dll"
+windows.release.x86_64 = "res://addons/box3d/bin/libbox3d_godot.windows.template_release.x86_64.dll"
+linux.debug.x86_64 = "res://addons/box3d/bin/libbox3d_godot.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://addons/box3d/bin/libbox3d_godot.linux.template_release.x86_64.so"

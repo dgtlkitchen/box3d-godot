@@ -1,0 +1,15 @@
+; Headless test project for the Box3D PhysicsServer3D (src/server/, WP-1024).
+; Box3D is selected as the 3D physics engine; the library is the fork's own,
+; loaded through box3d_library_init (addons/box3d/box3d.gdextension), which
+; initialises from MODULE_INITIALIZATION_LEVEL_SERVERS so the server registers.
+
+config_version=5
+
+[application]
+
+config/name="Box3D Physics Server Tests"
+config/features=PackedStringArray("4.7")
+
+[physics]
+
+3d/physics_engine="Box3D Physics"

@@ -91,7 +91,14 @@ wide8_avx2 = env.get("is_msvc", False) and not env.get("use_llvm", False) and en
 if wide8_avx2:
     box3d_c_sources = [f for f in box3d_c_sources if f.name != "wide8.c"]
 
-sources = Glob("src/*.cpp") + box3d_c_sources
+# The PhysicsServer3D ported from godot-box3d (src/server/, MIT, see its
+# LICENSE). One folder level below server/ (servers/, spaces/, objects/,
+# shapes/, joints/, misc/), so it is globbed explicitly; Glob is not recursive.
+# It includes its own headers by relative path and is compiled with exactly the
+# same flags as the rest of the library, strict floating point included.
+server_sources = Glob("src/server/*.cpp") + Glob("src/server/*/*.cpp")
+
+sources = Glob("src/*.cpp") + server_sources + box3d_c_sources
 
 if wide8_avx2:
     sources += env.SharedObject(source=File("../src/wide8.c"), CCFLAGS=env["CCFLAGS"] + ["/arch:AVX2"])

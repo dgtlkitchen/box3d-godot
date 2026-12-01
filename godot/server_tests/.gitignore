@@ -1,0 +1,3 @@
+# Godot's cache and the libraries the runner copies in before each run.
+.godot/
+addons/box3d/bin/

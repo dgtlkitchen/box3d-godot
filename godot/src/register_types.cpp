@@ -15,6 +15,7 @@
 #include "box3d_replay.h"
 #include "box3d_replay_renderer.h"
 #include "box3d_world.h"
+#include "server/box3d_server_register.hpp"
 
 #include <gdextension_interface.h>
 
@@ -26,6 +27,13 @@
 using namespace godot;
 
 void initialize_box3d_module(ModuleInitializationLevel p_level) {
+	// The PhysicsServer3D ported from godot-box3d (server/, WP-1024). It registers
+	// at SERVERS, before any scene class, through PhysicsServer3DManager; the
+	// nodes below are unchanged and still register at SCENE.
+	if (p_level == MODULE_INITIALIZATION_LEVEL_SERVERS) {
+		initialize_box3d_physics_server(p_level);
+		return;
+	}
 	// The editor-only layer (F-004): viewport gizmos for colliders and joints.
 	// This level is reached ONLY in the editor — an exported game never calls
 	// it, so none of these three classes is registered, instantiated or even
@@ -80,6 +88,10 @@ void initialize_box3d_module(ModuleInitializationLevel p_level) {
 }
 
 void uninitialize_box3d_module(ModuleInitializationLevel p_level) {
+	if (p_level == MODULE_INITIALIZATION_LEVEL_SERVERS) {
+		uninitialize_box3d_physics_server(p_level);
+		return;
+	}
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
@@ -95,7 +107,9 @@ GDExtensionBool GDE_EXPORT box3d_library_init(
 
 	init_obj.register_initializer(initialize_box3d_module);
 	init_obj.register_terminator(uninitialize_box3d_module);
-	init_obj.set_minimum_library_initialization_level(MODULE_INITIALIZATION_LEVEL_SCENE);
+	// SERVERS, not SCENE: the physics server must be registered with
+	// PhysicsServer3DManager before the engine creates its physics server.
+	init_obj.set_minimum_library_initialization_level(MODULE_INITIALIZATION_LEVEL_SERVERS);
 
 	return init_obj.init();
 }

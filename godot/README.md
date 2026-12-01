@@ -363,6 +363,61 @@ every sample; `res://tests/test_features.tscn -- --selftest` exercises the
 binding feature-by-feature; `res://tests/test_shoot.tscn -- --selftest` loads the
 shell and verifies the menu + ball shooting.
 
+## Physics server
+
+The library also registers Box3D as Godot's 3D physics engine: a
+`PhysicsServer3DExtension` named **`Box3D Physics`** (Project Settings >
+Physics > 3D > Physics Engine). The stock `StaticBody3D`, `RigidBody3D`,
+`CharacterBody3D`, `Area3D`, `RayCast3D`, `ShapeCast3D` and pin, hinge and
+slider joints then run on Box3D. The code is ported from
+[godot-box3d](https://github.com/bearlikelion/godot-box3d) (MIT, Mark Arneman,
+commit `f073c2d`) and lives in [`src/server/`](src/server), with its licence
+and its own README (provenance, what the port changed, the layer packing).
+
+- It registers at `MODULE_INITIALIZATION_LEVEL_SERVERS`, so the entry symbol
+  `box3d_library_init` now starts there. The `Box3D*` nodes still register at
+  `SCENE` and work as before; with the engine left at its default, nothing
+  changes for them.
+- The server's spaces are their own Box3D worlds. A `Box3DWorld` does not
+  share them yet, and the server's `_step()` still uses Godot's delta.
+- The length scale is the same `physics/box3d/length_units_per_meter` setting;
+  the server applies it first. `physics/box3d/worker_count` sets the server's
+  worker threads (0 = detected performance cores).
+- Godot's layer rule (either mask) holds: layer and mask are packed into both
+  halves of Box3D's 64-bit filter, so all 64 bits are used (see
+  [`src/server/README.md`](src/server/README.md#collision-layers)).
+
+**Height maps.** Box3D's height field starts at the body origin, takes no
+transform and is allowed on static bodies only, so each `HeightMapShape3D`
+attachment gets its own hidden static Box3D body, centred as Godot centres it and
+placed by the attachment's offset, rotation and positive per-axis scale. Hits
+report the real body. Owners may be static or kinematic (and areas); on a dynamic
+`RigidBody3D` the map gets no collision and one error is printed, and so does a
+zero, mirrored or sheared scale. When a static or kinematic owner moves, the hidden
+body is teleported with it (at once for a teleport, after every step for a
+kinematic body) and touching bodies are woken; it has no velocity, so it lifts a
+body resting on it but does not carry it sideways. Details:
+[`src/server/README.md`](src/server/README.md#height-maps-one-hidden-static-body-per-attachment).
+
+Not supported yet; these methods report an error or do nothing
+(full table in [`src/server/README.md`](src/server/README.md#not-supported)):
+
+- **Cone twist:** `joint_make_cone_twist` errors; `cone_twist_joint_set/get_param` do nothing.
+- **6DOF:** `joint_make_generic_6dof` errors; `generic_6dof_joint_set/get_param` and `_set/get_flag` do nothing.
+- **Soft bodies:** `soft_body_create` errors; every other `soft_body_*` method does nothing.
+- **Custom shapes:** `custom_shape_create` errors.
+- **Debug contacts:** `space_set_debug_contacts` does nothing; `space_get_contacts` is empty and `space_get_contact_count` is 0.
+- **Editor picking:** `body_set_ray_pickable` and `area_set_ray_pickable` do nothing.
+- **No Box3D equivalent:** shape margin and custom solver bias, body user flags,
+  the contacts-reported depth threshold and joint solver priority are ignored;
+  several hinge, pin and slider joint parameters are ignored with a warning.
+
+Headless tests: [`server_tests/`](server_tests) is a project with Box3D as the
+engine, holding godot-box3d's tests plus `stock_nodes_test.gd` and
+the `heightmap_*_test.gd` files. Run one with
+`godot --headless --path server_tests --script res://tests/<name>_test.gd`
+after copying the built library into `server_tests/addons/box3d/bin/`.
+
 ## Building
 
 No build output is tracked. To just run the demo, download

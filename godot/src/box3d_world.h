@@ -225,9 +225,6 @@ private:
 	mutable bool step_pending_apply = false; // main thread only
 
 	void ensure_world();
-	// Reads physics/box3d/length_units_per_meter and hands it to
-	// b3SetLengthUnitsPerMeter. Runs once per process; see the definition.
-	static void apply_length_units_setting();
 	// Editor-only: true when any descendant is a Box3DBody. Walks the subtree,
 	// so it is only ever called from _get_configuration_warnings().
 	static bool has_body_descendant(const Node *p_node);
@@ -333,6 +330,12 @@ public:
 	// another unit — every inspector suffix in this binding says metres.
 	static double get_length_units_per_meter();
 	static bool set_length_units_per_meter(double p_units);
+	// Reads physics/box3d/length_units_per_meter and hands it to
+	// b3SetLengthUnitsPerMeter. Runs once per process; see the definition.
+	// Public so the physics server (server/), which registers at
+	// MODULE_INITIALIZATION_LEVEL_SERVERS before this class exists, applies the
+	// same setting first; every later call is a no-op.
+	static void apply_length_units_setting();
 
 	// Internal: returns a valid world id, creating the world on demand.
 	b3WorldId get_world_id();
