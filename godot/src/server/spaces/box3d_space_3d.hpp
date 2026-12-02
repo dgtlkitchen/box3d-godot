@@ -76,6 +76,9 @@ class Box3DSpace3D {
 	// Steps taken since the space was created (one per server step while active).
 	uint64_t get_step_count() const { return step_count; }
 
+	// The server joints broken by the most recent step, in RID order (WP-1029 W2).
+	const LocalVector<RID>& get_broken_joints() const { return broken_joints; }
+
 	// A held space keeps its place among the active spaces (its copy-back to nodes and
 	// its queries keep working), but the server's automatic step skips it (WP-1025 W5).
 	bool is_step_held() const { return step_held; }
@@ -146,6 +149,9 @@ class Box3DSpace3D {
 
 	void _pull_sensor_events();
 
+	// Breaks every server joint whose threshold the step exceeded, in RID order.
+	void _break_joints();
+
 	void _queue_area_event(const Box3DAreaImpl3D& p_area, const SensorPair& p_pair,
 						   PhysicsServer3D::AreaBodyStatus p_status);
 
@@ -166,6 +172,7 @@ class Box3DSpace3D {
 	b3CustomFilterFcn* node_filter = nullptr;
 	void* node_filter_context = nullptr;
 	uint64_t step_count = 0;
+	LocalVector<RID> broken_joints;
 	bool step_held = false;
 	// Set by step(), cleared by flush_queries(). Body callbacks (force integration, state
 	// sync) run only in the first flush after a step, so each step gets exactly one

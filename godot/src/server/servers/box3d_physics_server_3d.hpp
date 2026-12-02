@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../containers/rid_owner.hpp"
+#include "../joints/box3d_joint_impl_3d.hpp"
 
 #include <godot_cpp/classes/physics_direct_body_state3d.hpp>
 #include <godot_cpp/classes/physics_server3d_extension.hpp>
@@ -9,12 +10,12 @@
 
 #include <cstdint>
 #include <map>
+#include <vector>
 
 using namespace godot;
 
 class Box3DAreaImpl3D;
 class Box3DBodyImpl3D;
-class Box3DJointImpl3D;
 class Box3DShapeImpl3D;
 class Box3DShapedObjectImpl3D;
 class Box3DSpace3D;
@@ -43,6 +44,42 @@ class Box3DPhysicsServer3D final : public PhysicsServer3DExtension {
 
 	// Steps the space has taken since it was created, automatic and manual.
 	int64_t space_get_step_count(const RID& p_space) const;
+
+	// --- Joint breaking and the slider motor by RID (WP-1029 W2, W3), bound for GDScript ---
+
+	// Break thresholds in newtons / newton-metres; 0 or less means never (the default).
+	// They belong to the RID: they survive Godot re-making the joint, and may be set
+	// before the node has made it.
+	void joint_set_break_force(const RID& p_joint, real_t p_newtons);
+
+	real_t joint_get_break_force(const RID& p_joint) const;
+
+	void joint_set_break_torque(const RID& p_joint, real_t p_newton_metres);
+
+	real_t joint_get_break_torque(const RID& p_joint) const;
+
+	// A broken joint stays broken for the life of its RID.
+	bool joint_is_broken(const RID& p_joint) const;
+
+	// The space step count (space_get_step_count) of the step that broke it; 0 if intact.
+	int64_t joint_get_break_step(const RID& p_joint) const;
+
+	// The joints broken by the space's most recent step, in RID order.
+	TypedArray<RID> space_get_broken_joints(const RID& p_space) const;
+
+	void slider_joint_set_motor_enabled(const RID& p_joint, bool p_enabled);
+
+	bool slider_joint_is_motor_enabled(const RID& p_joint) const;
+
+	// Metres per second, of body B relative to body A along the slide axis.
+	void slider_joint_set_motor_target_velocity(const RID& p_joint, real_t p_velocity);
+
+	real_t slider_joint_get_motor_target_velocity(const RID& p_joint) const;
+
+	// Newtons; the motor never pushes harder.
+	void slider_joint_set_motor_max_force(const RID& p_joint, real_t p_force);
+
+	real_t slider_joint_get_motor_max_force(const RID& p_joint) const;
 
 	Box3DPhysicsServer3D();
 
@@ -311,6 +348,22 @@ class Box3DPhysicsServer3D final : public PhysicsServer3DExtension {
 	// Destroys every collision exception referencing a body, both directions.
 	void _clear_collision_exceptions(Box3DBodyImpl3D* p_body);
 
+	// Binds a freshly made joint to its RID and its per-RID settings, then builds it.
+	void _install_joint(const RID& p_joint, Box3DJointImpl3D* p_joint_impl);
+
+	// The per-RID settings of a joint RID (null if the RID is not a joint).
+	Box3DJointMeta* _joint_meta(const RID& p_joint);
+
+	const Box3DJointMeta* _joint_meta(const RID& p_joint) const;
+
+	// Leaves a busy section; the outermost one frees the spaces freed inside it.
+	void _leave_busy();
+
+	// Deletes a space object and its default area (the RIDs are already gone).
+	void _delete_space(Box3DSpace3D* p_space);
+
+	void _delete_deferred_spaces();
+
 	static Box3DPhysicsServer3D* singleton;
 
 	RID_PtrOwner<Box3DSpace3D> space_owner;
@@ -329,6 +382,11 @@ class Box3DPhysicsServer3D final : public PhysicsServer3DExtension {
 	// physics/3d/run_on_separate_thread was on at start-up: the server refuses to step.
 	bool refuses_to_step = false;
 	// Above 0 inside _step(), _flush_queries() and space_step_ticks(): a manual step
-	// from there would be re-entrant.
+	// from there would be re-entrant, and a space freed there is deleted only when the
+	// outermost section ends (WP-1029 W5).
 	int busy = 0;
+	// Spaces whose RID was freed while busy: no longer reachable by RID, deleted later.
+	std::vector<Box3DSpace3D*> deferred_space_deletes;
+	// Per joint RID, keyed by RID id; created with the RID, erased when it is freed.
+	std::map<uint64_t, Box3DJointMeta> joint_meta;
 };

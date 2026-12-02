@@ -1,6 +1,7 @@
 #include "box3d_physics_server_3d.hpp"
 
 #include "../joints/box3d_filter_joint_impl_3d.hpp"
+#include "../joints/box3d_generic_6dof_joint_impl_3d.hpp"
 #include "../joints/box3d_hinge_joint_impl_3d.hpp"
 #include "../joints/box3d_joint_impl_3d.hpp"
 #include "../joints/box3d_pin_joint_impl_3d.hpp"
@@ -954,7 +955,25 @@ RID Box3DPhysicsServer3D::_joint_create() {
 	// _joint_make_pin/_joint_make_hinge/_joint_make_slider is called (see below), since
 	// only then are the joint type and both body RIDs known.
 	const RID rid = joint_owner.make_rid(nullptr);
+	joint_meta[rid.get_id()] = Box3DJointMeta();
 	return rid;
+}
+
+void Box3DPhysicsServer3D::_install_joint(const RID& p_joint, Box3DJointImpl3D* p_joint_impl) {
+	p_joint_impl->set_rid(p_joint);
+	p_joint_impl->set_meta(_joint_meta(p_joint));
+	joint_owner.replace(p_joint, p_joint_impl);
+	p_joint_impl->rebuild();
+}
+
+Box3DJointMeta* Box3DPhysicsServer3D::_joint_meta(const RID& p_joint) {
+	const auto entry = joint_meta.find(p_joint.get_id());
+	return entry != joint_meta.end() ? &entry->second : nullptr;
+}
+
+const Box3DJointMeta* Box3DPhysicsServer3D::_joint_meta(const RID& p_joint) const {
+	const auto entry = joint_meta.find(p_joint.get_id());
+	return entry != joint_meta.end() ? &entry->second : nullptr;
 }
 
 void Box3DPhysicsServer3D::_joint_clear(const RID& p_joint) {
@@ -979,11 +998,8 @@ void Box3DPhysicsServer3D::_joint_make_pin(const RID& p_joint, const RID& p_body
 		return;
 	}
 
-	auto* joint =
-		memnew(Box3DPinJointImpl3D(body_a, body_b, Transform3D(Basis(), p_local_a), Transform3D(Basis(), p_local_b)));
-	joint->set_rid(p_joint);
-	joint_owner.replace(p_joint, joint);
-	joint->rebuild();
+	_install_joint(p_joint, memnew(Box3DPinJointImpl3D(body_a, body_b, Transform3D(Basis(), p_local_a),
+													   Transform3D(Basis(), p_local_b))));
 }
 
 void Box3DPhysicsServer3D::_pin_joint_set_param(const RID& p_joint, PhysicsServer3D::PinJointParam p_param,
@@ -1052,10 +1068,7 @@ void Box3DPhysicsServer3D::_joint_make_hinge(const RID& p_joint, const RID& p_bo
 	// HingeJoint3D convention uses local Z as the hinge axis too (the incoming p_hinge_a/b
 	// transforms are the joint frames as Godot core builds them for HingeJoint3D), so no
 	// remap is required here.
-	auto* joint = memnew(Box3DHingeJointImpl3D(body_a, body_b, p_hinge_a, p_hinge_b));
-	joint->set_rid(p_joint);
-	joint_owner.replace(p_joint, joint);
-	joint->rebuild();
+	_install_joint(p_joint, memnew(Box3DHingeJointImpl3D(body_a, body_b, p_hinge_a, p_hinge_b)));
 }
 
 void Box3DPhysicsServer3D::_joint_make_hinge_simple(const RID& p_joint, const RID& p_body_a, const Vector3& p_pivot_a,
@@ -1077,10 +1090,7 @@ void Box3DPhysicsServer3D::_joint_make_hinge_simple(const RID& p_joint, const RI
 	const Transform3D frame_a(Basis(rotation_a), p_pivot_a);
 	const Transform3D frame_b(Basis(rotation_b), p_pivot_b);
 
-	auto* joint = memnew(Box3DHingeJointImpl3D(body_a, body_b, frame_a, frame_b));
-	joint->set_rid(p_joint);
-	joint_owner.replace(p_joint, joint);
-	joint->rebuild();
+	_install_joint(p_joint, memnew(Box3DHingeJointImpl3D(body_a, body_b, frame_a, frame_b)));
 }
 
 void Box3DPhysicsServer3D::_hinge_joint_set_param(const RID& p_joint, PhysicsServer3D::HingeJointParam p_param,
@@ -1111,20 +1121,20 @@ bool Box3DPhysicsServer3D::_hinge_joint_get_flag(const RID& p_joint, PhysicsServ
 
 void Box3DPhysicsServer3D::_joint_make_slider(const RID& p_joint, const RID& p_body_a, const Transform3D& p_local_ref_a,
 											  const RID& p_body_b, const Transform3D& p_local_ref_b) {
+	ERR_FAIL_COND(!joint_owner.owns(p_joint));
 	_joint_clear(p_joint);
 
 	Box3DBodyImpl3D* body_a = body_owner.get_or_null(p_body_a);
-	Box3DBodyImpl3D* body_b = body_owner.get_or_null(p_body_b);
 	ERR_FAIL_NULL(body_a);
-	ERR_FAIL_NULL(body_b);
+	// An empty body B anchors body A to the world (WP-1029): Godot's Joint3D passes RID()
+	// and local frame B in world space when only one body is set.
+	Box3DBodyImpl3D* body_b = body_owner.get_or_null(p_body_b);
+	ERR_FAIL_COND_MSG(p_body_b.is_valid() && body_b == nullptr, "Box3D: SliderJoint3D body B is not a body.");
 
 	// Box3D's prismatic joint slides along the LOCAL X axis of local frame A, matching
 	// Godot's SliderJoint3D convention (which also slides along local X), so no axis
 	// remap is required here.
-	auto* joint = memnew(Box3DSliderJointImpl3D(body_a, body_b, p_local_ref_a, p_local_ref_b));
-	joint->set_rid(p_joint);
-	joint_owner.replace(p_joint, joint);
-	joint->rebuild();
+	_install_joint(p_joint, memnew(Box3DSliderJointImpl3D(body_a, body_b, p_local_ref_a, p_local_ref_b)));
 }
 
 void Box3DPhysicsServer3D::_slider_joint_set_param(const RID& p_joint, PhysicsServer3D::SliderJointParam p_param,
@@ -1158,23 +1168,45 @@ float Box3DPhysicsServer3D::_cone_twist_joint_get_param(const RID& p_joint,
 void Box3DPhysicsServer3D::_joint_make_generic_6dof(const RID& p_joint, const RID& p_body_a,
 													const Transform3D& p_local_ref_a, const RID& p_body_b,
 													const Transform3D& p_local_ref_b) {
-	ERR_FAIL_MSG("Box3D: Generic6DOFJoint3D is not supported; use PinJoint3D, HingeJoint3D, or SliderJoint3D instead.");
+	ERR_FAIL_COND(!joint_owner.owns(p_joint));
+	_joint_clear(p_joint);
+
+	Box3DBodyImpl3D* body_a = body_owner.get_or_null(p_body_a);
+	ERR_FAIL_NULL(body_a);
+	// An empty body B welds body A to the world (see _joint_make_slider).
+	Box3DBodyImpl3D* body_b = body_owner.get_or_null(p_body_b);
+	ERR_FAIL_COND_MSG(p_body_b.is_valid() && body_b == nullptr, "Box3D: Generic6DOFJoint3D body B is not a body.");
+
+	// Starts fully locked (the node's defaults): a weld until a parameter says otherwise.
+	_install_joint(p_joint, memnew(Box3DGeneric6DOFJointImpl3D(body_a, body_b, p_local_ref_a, p_local_ref_b)));
 }
 
 void Box3DPhysicsServer3D::_generic_6dof_joint_set_param(const RID& p_joint, Vector3::Axis p_axis,
-														 PhysicsServer3D::G6DOFJointAxisParam p_param, float p_value) {}
+														 PhysicsServer3D::G6DOFJointAxisParam p_param, float p_value) {
+	auto* joint = dynamic_cast<Box3DGeneric6DOFJointImpl3D*>(joint_owner.get_or_null(p_joint));
+	ERR_FAIL_NULL(joint);
+	joint->set_param(p_axis, p_param, p_value);
+}
 
 float Box3DPhysicsServer3D::_generic_6dof_joint_get_param(const RID& p_joint, Vector3::Axis p_axis,
 														  PhysicsServer3D::G6DOFJointAxisParam p_param) const {
-	return 0.0;
+	auto* joint = dynamic_cast<Box3DGeneric6DOFJointImpl3D*>(joint_owner.get_or_null(p_joint));
+	ERR_FAIL_NULL_V(joint, 0.0);
+	return joint->get_param(p_axis, p_param);
 }
 
 void Box3DPhysicsServer3D::_generic_6dof_joint_set_flag(const RID& p_joint, Vector3::Axis p_axis,
-														PhysicsServer3D::G6DOFJointAxisFlag p_flag, bool p_enable) {}
+														PhysicsServer3D::G6DOFJointAxisFlag p_flag, bool p_enable) {
+	auto* joint = dynamic_cast<Box3DGeneric6DOFJointImpl3D*>(joint_owner.get_or_null(p_joint));
+	ERR_FAIL_NULL(joint);
+	joint->set_flag(p_axis, p_flag, p_enable);
+}
 
 bool Box3DPhysicsServer3D::_generic_6dof_joint_get_flag(const RID& p_joint, Vector3::Axis p_axis,
 														PhysicsServer3D::G6DOFJointAxisFlag p_flag) const {
-	return false;
+	auto* joint = dynamic_cast<Box3DGeneric6DOFJointImpl3D*>(joint_owner.get_or_null(p_joint));
+	ERR_FAIL_NULL_V(joint, false);
+	return joint->get_flag(p_axis, p_flag);
 }
 
 PhysicsServer3D::JointType Box3DPhysicsServer3D::_joint_get_type(const RID& p_joint) const {
@@ -1339,6 +1371,7 @@ void Box3DPhysicsServer3D::_free_rid(const RID& p_rid) {
 		// _joint_clear() keeps a null placeholder so the RID can be rebound.
 		// Free the owned RID even when no concrete joint remains.
 		joint_owner.free(p_rid);
+		joint_meta.erase(p_rid.get_id());
 		return;
 	}
 
@@ -1369,16 +1402,22 @@ void Box3DPhysicsServer3D::_free_rid(const RID& p_rid) {
 	}
 
 	if (Box3DSpace3D* space = space_owner.get_or_null(p_rid)) {
+		// The RIDs go now; the objects stay until no step or flush is running (WP-1029 W5):
+		// a callback of a space's own step or copy-back (a Box3DWorld signal, a body's
+		// _integrate_forces, an Area3D monitor) may free it, and the server's loops and
+		// the space itself are still using it then. They re-resolve by RID and skip it.
 		Box3DAreaImpl3D* default_area = space->get_default_area();
 		if (default_area != nullptr) {
-			const RID default_area_rid = default_area->get_rid();
-			space->unregister_area(default_area);
-			memdelete(default_area);
-			area_owner.free(default_area_rid);
+			area_owner.free(default_area->get_rid());
 		}
 		active_spaces.erase(p_rid.get_id());
-		memdelete(space);
+		space->set_active(false);
 		space_owner.free(p_rid);
+		if (busy > 0) {
+			deferred_space_deletes.push_back(space);
+		} else {
+			_delete_space(space);
+		}
 		return;
 	}
 }
@@ -1417,7 +1456,7 @@ void Box3DPhysicsServer3D::_step(float p_step) {
 			space->step(BOX3D_FIXED_STEP);
 		}
 	}
-	busy--;
+	_leave_busy();
 }
 
 LocalVector<RID> Box3DPhysicsServer3D::_active_space_rids() const {
@@ -1434,6 +1473,29 @@ void Box3DPhysicsServer3D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("space_is_step_held", "space"), &Box3DPhysicsServer3D::space_is_step_held);
 	ClassDB::bind_method(D_METHOD("space_step_ticks", "space", "ticks"), &Box3DPhysicsServer3D::space_step_ticks);
 	ClassDB::bind_method(D_METHOD("space_get_step_count", "space"), &Box3DPhysicsServer3D::space_get_step_count);
+
+	ClassDB::bind_method(D_METHOD("joint_set_break_force", "joint", "newtons"),
+						 &Box3DPhysicsServer3D::joint_set_break_force);
+	ClassDB::bind_method(D_METHOD("joint_get_break_force", "joint"), &Box3DPhysicsServer3D::joint_get_break_force);
+	ClassDB::bind_method(D_METHOD("joint_set_break_torque", "joint", "newton_metres"),
+						 &Box3DPhysicsServer3D::joint_set_break_torque);
+	ClassDB::bind_method(D_METHOD("joint_get_break_torque", "joint"), &Box3DPhysicsServer3D::joint_get_break_torque);
+	ClassDB::bind_method(D_METHOD("joint_is_broken", "joint"), &Box3DPhysicsServer3D::joint_is_broken);
+	ClassDB::bind_method(D_METHOD("joint_get_break_step", "joint"), &Box3DPhysicsServer3D::joint_get_break_step);
+	ClassDB::bind_method(D_METHOD("space_get_broken_joints", "space"), &Box3DPhysicsServer3D::space_get_broken_joints);
+
+	ClassDB::bind_method(D_METHOD("slider_joint_set_motor_enabled", "joint", "enabled"),
+						 &Box3DPhysicsServer3D::slider_joint_set_motor_enabled);
+	ClassDB::bind_method(D_METHOD("slider_joint_is_motor_enabled", "joint"),
+						 &Box3DPhysicsServer3D::slider_joint_is_motor_enabled);
+	ClassDB::bind_method(D_METHOD("slider_joint_set_motor_target_velocity", "joint", "velocity"),
+						 &Box3DPhysicsServer3D::slider_joint_set_motor_target_velocity);
+	ClassDB::bind_method(D_METHOD("slider_joint_get_motor_target_velocity", "joint"),
+						 &Box3DPhysicsServer3D::slider_joint_get_motor_target_velocity);
+	ClassDB::bind_method(D_METHOD("slider_joint_set_motor_max_force", "joint", "newtons"),
+						 &Box3DPhysicsServer3D::slider_joint_set_motor_max_force);
+	ClassDB::bind_method(D_METHOD("slider_joint_get_motor_max_force", "joint"),
+						 &Box3DPhysicsServer3D::slider_joint_get_motor_max_force);
 }
 
 void Box3DPhysicsServer3D::space_set_step_held(const RID& p_space, bool p_held) {
@@ -1470,10 +1532,15 @@ int64_t Box3DPhysicsServer3D::space_step_ticks(const RID& p_space, int64_t p_tic
 		}
 		space->step(BOX3D_FIXED_STEP);
 		taken++;
+		// A Box3DWorld signal inside the step may have freed the space.
+		space = space_owner.get_or_null(p_space);
+		if (space == nullptr) {
+			break;
+		}
 		// The copy-back of this step: state sync, force integration, area events.
 		space->flush_queries();
 	}
-	busy--;
+	_leave_busy();
 	return taken;
 }
 
@@ -1481,6 +1548,130 @@ int64_t Box3DPhysicsServer3D::space_get_step_count(const RID& p_space) const {
 	Box3DSpace3D* space = space_owner.get_or_null(p_space);
 	ERR_FAIL_NULL_V(space, 0);
 	return (int64_t)space->get_step_count();
+}
+
+// --- Joint breaking and the slider motor (WP-1029) ---
+
+void Box3DPhysicsServer3D::joint_set_break_force(const RID& p_joint, real_t p_newtons) {
+	Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_MSG(meta, "Box3D Physics: joint_set_break_force() needs a joint RID.");
+	ERR_FAIL_COND_MSG(Math::is_nan(p_newtons), "Box3D Physics: a break force cannot be NaN.");
+	meta->break_force = p_newtons;
+	// No wake: a resting joint is checked again when something wakes it (Box3D checks
+	// only awake joints), so setting thresholds at load keeps a sleeping scaffold asleep.
+	if (Box3DJointImpl3D* joint = joint_owner.get_or_null(p_joint)) {
+		joint->apply_break_thresholds();
+	}
+}
+
+real_t Box3DPhysicsServer3D::joint_get_break_force(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, 0.0, "Box3D Physics: joint_get_break_force() needs a joint RID.");
+	return meta->break_force;
+}
+
+void Box3DPhysicsServer3D::joint_set_break_torque(const RID& p_joint, real_t p_newton_metres) {
+	Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_MSG(meta, "Box3D Physics: joint_set_break_torque() needs a joint RID.");
+	ERR_FAIL_COND_MSG(Math::is_nan(p_newton_metres), "Box3D Physics: a break torque cannot be NaN.");
+	meta->break_torque = p_newton_metres;
+	if (Box3DJointImpl3D* joint = joint_owner.get_or_null(p_joint)) {
+		joint->apply_break_thresholds();
+	}
+}
+
+real_t Box3DPhysicsServer3D::joint_get_break_torque(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, 0.0, "Box3D Physics: joint_get_break_torque() needs a joint RID.");
+	return meta->break_torque;
+}
+
+bool Box3DPhysicsServer3D::joint_is_broken(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, false, "Box3D Physics: joint_is_broken() needs a joint RID.");
+	return meta->broken;
+}
+
+int64_t Box3DPhysicsServer3D::joint_get_break_step(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, 0, "Box3D Physics: joint_get_break_step() needs a joint RID.");
+	return (int64_t)meta->break_step;
+}
+
+TypedArray<RID> Box3DPhysicsServer3D::space_get_broken_joints(const RID& p_space) const {
+	TypedArray<RID> result;
+	Box3DSpace3D* space = space_owner.get_or_null(p_space);
+	ERR_FAIL_NULL_V(space, result);
+	for (const RID& rid : space->get_broken_joints()) {
+		result.push_back(rid);
+	}
+	return result;
+}
+
+namespace {
+// The slider a motor call addresses: null (and the call only stores the value) while the
+// RID is still a placeholder; an error for a joint of another type.
+bool check_slider_target(Box3DJointImpl3D* p_joint, Box3DSliderJointImpl3D*& r_slider) {
+	r_slider = dynamic_cast<Box3DSliderJointImpl3D*>(p_joint);
+	return p_joint == nullptr || r_slider != nullptr;
+}
+} // namespace
+
+void Box3DPhysicsServer3D::slider_joint_set_motor_enabled(const RID& p_joint, bool p_enabled) {
+	Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_MSG(meta, "Box3D Physics: slider_joint_set_motor_enabled() needs a joint RID.");
+	Box3DSliderJointImpl3D* slider = nullptr;
+	ERR_FAIL_COND_MSG(!check_slider_target(joint_owner.get_or_null(p_joint), slider),
+					  "Box3D Physics: the slider motor needs a SliderJoint3D.");
+	meta->motor_enabled = p_enabled;
+	if (slider != nullptr) {
+		slider->apply_motor();
+	}
+}
+
+bool Box3DPhysicsServer3D::slider_joint_is_motor_enabled(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, false, "Box3D Physics: slider_joint_is_motor_enabled() needs a joint RID.");
+	return meta->motor_enabled;
+}
+
+void Box3DPhysicsServer3D::slider_joint_set_motor_target_velocity(const RID& p_joint, real_t p_velocity) {
+	Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_MSG(meta, "Box3D Physics: slider_joint_set_motor_target_velocity() needs a joint RID.");
+	ERR_FAIL_COND_MSG(!Math::is_finite(p_velocity), "Box3D Physics: a motor velocity must be finite.");
+	Box3DSliderJointImpl3D* slider = nullptr;
+	ERR_FAIL_COND_MSG(!check_slider_target(joint_owner.get_or_null(p_joint), slider),
+					  "Box3D Physics: the slider motor needs a SliderJoint3D.");
+	meta->motor_target_velocity = p_velocity;
+	if (slider != nullptr) {
+		slider->apply_motor();
+	}
+}
+
+real_t Box3DPhysicsServer3D::slider_joint_get_motor_target_velocity(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, 0.0, "Box3D Physics: slider_joint_get_motor_target_velocity() needs a joint RID.");
+	return meta->motor_target_velocity;
+}
+
+void Box3DPhysicsServer3D::slider_joint_set_motor_max_force(const RID& p_joint, real_t p_force) {
+	Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_MSG(meta, "Box3D Physics: slider_joint_set_motor_max_force() needs a joint RID.");
+	ERR_FAIL_COND_MSG(!Math::is_finite(p_force) || p_force < 0.0,
+					  "Box3D Physics: a motor force must be finite and not negative.");
+	Box3DSliderJointImpl3D* slider = nullptr;
+	ERR_FAIL_COND_MSG(!check_slider_target(joint_owner.get_or_null(p_joint), slider),
+					  "Box3D Physics: the slider motor needs a SliderJoint3D.");
+	meta->motor_max_force = p_force;
+	if (slider != nullptr) {
+		slider->apply_motor();
+	}
+}
+
+real_t Box3DPhysicsServer3D::slider_joint_get_motor_max_force(const RID& p_joint) const {
+	const Box3DJointMeta* meta = _joint_meta(p_joint);
+	ERR_FAIL_NULL_V_MSG(meta, 0.0, "Box3D Physics: slider_joint_get_motor_max_force() needs a joint RID.");
+	return meta->motor_max_force;
 }
 
 void Box3DPhysicsServer3D::_sync() {}
@@ -1497,12 +1688,42 @@ void Box3DPhysicsServer3D::_flush_queries() {
 			space->flush_queries();
 		}
 	}
-	busy--;
+	_leave_busy();
 }
 
 void Box3DPhysicsServer3D::_end_sync() {}
 
-void Box3DPhysicsServer3D::_finish() {}
+void Box3DPhysicsServer3D::_finish() {
+	_delete_deferred_spaces();
+}
+
+void Box3DPhysicsServer3D::_leave_busy() {
+	busy--;
+	if (busy == 0) {
+		_delete_deferred_spaces();
+	}
+}
+
+void Box3DPhysicsServer3D::_delete_space(Box3DSpace3D* p_space) {
+	Box3DAreaImpl3D* default_area = p_space->get_default_area();
+	if (default_area != nullptr) {
+		p_space->unregister_area(default_area);
+		p_space->set_default_area(nullptr);
+		memdelete(default_area);
+	}
+	memdelete(p_space);
+}
+
+void Box3DPhysicsServer3D::_delete_deferred_spaces() {
+	// A space's destructor tells its Box3DWorld listeners, whose handlers may free more.
+	while (!deferred_space_deletes.empty()) {
+		const std::vector<Box3DSpace3D*> deleting = std::move(deferred_space_deletes);
+		deferred_space_deletes.clear();
+		for (Box3DSpace3D* space : deleting) {
+			_delete_space(space);
+		}
+	}
+}
 
 bool Box3DPhysicsServer3D::_is_flushing_queries() const {
 	for (const auto& entry : active_spaces) {

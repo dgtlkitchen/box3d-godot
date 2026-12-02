@@ -1,5 +1,6 @@
 #include "box3d_space_3d.hpp"
 
+#include "../joints/box3d_joint_impl_3d.hpp"
 #include "../misc/box3d_globals.hpp"
 #include "../misc/type_conversions.hpp"
 #include "../objects/box3d_area_impl_3d.hpp"
@@ -194,6 +195,9 @@ void Box3DSpace3D::step(float p_step) {
 	step_count++;
 	stepped_since_flush = true;
 
+	// Before any user code can run (the Box3DWorld signals below): a joint that broke in
+	// this step is gone before the next one, and its bodies are awake.
+	_break_joints();
 	_pull_body_events();
 	_pull_sensor_events();
 
@@ -368,6 +372,33 @@ void Box3DSpace3D::_apply_area_overrides() {
 		const Vector3 delta = overrides.gravity * body->get_gravity_scale() * last_step;
 		const b3Vec3 velocity = b3Body_GetLinearVelocity(body->get_body_id());
 		b3Body_SetLinearVelocity(body->get_body_id(), b3Add(velocity, godot_to_b3(delta)));
+	}
+}
+
+void Box3DSpace3D::_break_joints() {
+	broken_joints.clear();
+	// Box3D reports an awake joint whose constraint force or torque reached its threshold
+	// in any sub-step of this step. The thresholds of server joints are FLT_MAX unless a
+	// break threshold is set, so every server joint reported here breaks. Box3D lists the
+	// events in its joint-id order, the same with any worker count; they are broken (and
+	// reported) in RID order, i.e. creation order, all the same.
+	const b3JointEvents events = b3World_GetJointEvents(world_id);
+	std::vector<Box3DJointImpl3D*> breaking;
+	for (int i = 0; i < events.count; i++) {
+		const b3JointEvent& event = events.jointEvents[i];
+		// Null for a Box3D* node's joint in a shared world; the node reports its own.
+		auto* joint = box3d_server_object<Box3DJointImpl3D>(event.userData);
+		if (joint == nullptr || !joint->has_joint_id() || !B3_ID_EQUALS(joint->get_joint_id(), event.jointId)) {
+			continue;
+		}
+		breaking.push_back(joint);
+	}
+	std::sort(breaking.begin(), breaking.end(), [](Box3DJointImpl3D* p_a, Box3DJointImpl3D* p_b) {
+		return p_a->get_rid().get_id() < p_b->get_rid().get_id();
+	});
+	for (Box3DJointImpl3D* joint : breaking) {
+		joint->break_joint(step_count);
+		broken_joints.push_back(joint->get_rid());
 	}
 }
 

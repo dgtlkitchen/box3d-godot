@@ -16,6 +16,11 @@ b3JointId Box3DSliderJointImpl3D::_create_joint_id(b3WorldId p_world_id, b3BodyI
 	def.enableLimit = true;
 	def.lowerTranslation = (float)limit_lower;
 	def.upperTranslation = (float)limit_upper;
+	if (meta != nullptr) {
+		def.enableMotor = meta->motor_enabled;
+		def.motorSpeed = (float)meta->motor_target_velocity;
+		def.maxMotorForce = (float)meta->motor_max_force;
+	}
 	return b3CreatePrismaticJoint(p_world_id, &def);
 }
 
@@ -54,4 +59,15 @@ void Box3DSliderJointImpl3D::_apply_limit() {
 	if (has_joint_id()) {
 		b3PrismaticJoint_SetLimits(get_joint_id(), (float)limit_lower, (float)limit_upper);
 	}
+}
+
+void Box3DSliderJointImpl3D::apply_motor() {
+	if (!has_joint_id() || !b3Joint_IsValid(get_joint_id()) || meta == nullptr) {
+		return;
+	}
+	b3PrismaticJoint_EnableMotor(get_joint_id(), meta->motor_enabled);
+	b3PrismaticJoint_SetMotorSpeed(get_joint_id(), (float)meta->motor_target_velocity);
+	b3PrismaticJoint_SetMaxMotorForce(get_joint_id(), (float)meta->motor_max_force);
+	// A motor change on a resting body must move it.
+	b3Joint_WakeBodies(get_joint_id());
 }

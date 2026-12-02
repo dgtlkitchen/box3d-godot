@@ -54,6 +54,9 @@ Ported to this fork's Box3D (upstream `f36d061`, newer than godot-box3d's
   fixed iteration order, the `run_on_separate_thread` check and the world shared
   with `Box3DWorld`. See [Stepping](#stepping-wp-1025) and
   [One world with the Box3D* nodes](#one-world-with-the-box3d-nodes-wp-1025).
+- **Changed by WP-1029:** the weld, joints anchored to the world, break thresholds,
+  the slider motor and spaces freed during their own step. See
+  [Joints](#joints-wp-1029).
 
 ## Build
 
@@ -115,13 +118,28 @@ Node shapes in a shared world use the same packing; see
   space step as the automatic one, so the order of each step and its independence
   of the worker count are the same.
 
+  **A space freed during its own step or copy-back (WP-1029 W5).** A callback of a
+  step or copy-back may free a space, its own included: a `Box3DWorld` signal that
+  frees a `World3D`, a body's `_integrate_forces`, an `Area3D` monitor. The RID is
+  freed at once (the space can no longer be found, and is no longer stepped or
+  copied back), but the object is deleted only when the outermost `_step()`,
+  `_flush_queries()` or `space_step_ticks()` has returned, because the server's walk
+  and the space's own step are still using it. `space_step_ticks()` stops after the
+  step whose step or copy-back freed its space and returns the steps taken. Test:
+  `server_tests/tests/space_free_in_step_test.gd`.
+
   **One body callback per step.** A space's body callbacks (force integration and
   state sync, which is where `RigidBody3D` calls `_integrate_forces` and takes its
   new pose) run only in the first copy-back after a step, plus once in the first
   copy-back after the space is created (it prepares the first step). A copy-back
-  with no step before it drains `Area3D` events only. So each step is preceded by
-  exactly one `_integrate_forces`, and a force applied there acts on exactly one
-  step, in every case:
+  with no step before it drains `Area3D` events only. So a step is preceded by at
+  most one `_integrate_forces`, and a force applied there acts on exactly one step.
+  Two kinds of first step have none (WP-1029 W5): a body added to a space after
+  that space's first copy-back takes its first step without one (the callbacks of
+  the copy-back before it ran before the body existed), and so does every body of a
+  space that is activated in the middle of a tick (its first step comes before its
+  first copy-back). From then on there is exactly one before every step, in every
+  case:
   - automatic steps at any tick rate (120 or 30 ticks per second): the callbacks
     run in each tick's `_flush_queries()`, after the previous tick's step;
   - held, with `space_step_ticks(space, 1)` on every tick or every few ticks: they
@@ -210,6 +228,14 @@ engine nothing changes: the node creates its own world as before.
   `contact_ended` and `contact_hit` signals cover only pairs with at least one of
   its own bodies (the other side may be a server body, reported as null); pairs of
   two server bodies, or of another `Box3DWorld`'s bodies, are not reported.
+  **Decided (WP-1029 W5):** a `contact_ended` whose two shapes are both already
+  destroyed is not reported by a shared world. Box3D's end event then carries only
+  dangling shape ids, so the world cannot tell whose pair it was; a world of its own
+  reports it with null bodies and shapes, because every pair there is its own. Nothing
+  in the game connects to `contact_ended`, and the `Box3D*` nodes are retired (WP-1030,
+  WP-1028), so the pairs are not remembered from begin time (as the server does for
+  `Area3D` sensor pairs). A handler that needs the end of a contact whose bodies it
+  destroys records the pair when it destroys them.
 - **Collision layers (W8, TR-11).** The rule between a node shape and a server
   shape is Godot's: either mask holds the other's layer. Between two node shapes
   it stays Box3D's: both masks must hold the other's layer, as in a world of the
@@ -242,8 +268,8 @@ engine nothing changes: the node creates its own world as before.
   contacts too.
 - **Not covered by a test:** contact rules in a
   shared world, joints between a node body and a server body (there is no API for
-  them), and `Box3DCollisionShape.get_filter()`, which reports the packed halves
-  in a shared world.
+  them), `Box3DCollisionShape.get_filter()`, which reports the packed halves
+  in a shared world, and the dropped `contact_ended` above.
 
 The tests are `server_tests/tests/shared_world_test.gd` (resting both ways, the
 layer rules, queries, the ignored step, two `Box3DWorld`s and their contact
@@ -252,6 +278,87 @@ signals), `fixed_step_test.gd` (one step per tick, hold, step n),
 `step_reentry_test.gd` and `worker_determinism_test.gd`. The server tests' project runs at 120 physics ticks
 per second; six upstream tests count frames and now count twice as many (same
 simulated time), each marked with a WP-1025 comment.
+
+## Joints (WP-1029)
+
+Scenes express joints with Godot's stock nodes plus a few calls on the server's own
+API by the joint's RID (TR-16). Supported joints:
+
+| Godot node | Box3D joint | What is supported |
+|---|---|---|
+| `PinJoint3D` | spherical joint | anchors; `BIAS` and `DAMPING` as its spring (`IMPULSE_CLAMP` warns once). Two bodies only. |
+| `HingeJoint3D` | revolute joint | limits, motor (`MOTOR_TARGET_VELOCITY`, `MOTOR_MAX_IMPULSE` as the maximum torque); the bias, softness and relaxation parameters warn once. Two bodies only. |
+| `SliderJoint3D` | prismatic joint | the linear limits; a motor by RID (below); every other parameter warns once. One or two bodies. |
+| `Generic6DOFJoint3D`, fully locked | weld joint (rigid, 0 Hz) | every axis has its linear and angular limit enabled at lower = upper = 0, and no spring or motor: the node's defaults. One or two bodies. |
+| `Generic6DOFJoint3D`, any other set-up | none | one error per make ("... not supported yet ... the other set-ups come with WP-1027"); the joint does nothing. |
+| `ConeTwistJoint3D` | none | not supported (WP-1027). |
+
+Every joint also takes Godot's "exclude nodes from collision" (`collideConnected`)
+and the break thresholds below. Box3D's constraint tuning stays at its default (60 Hz,
+damping ratio 2, as on the `Box3D*` joint nodes), so a weld is slightly soft: under
+an 80 kg load dropped 0.25 m onto a scaffold deck it opens by at most 9 mm and
+settles below 1 mm (`weld_joint_test.gd`).
+
+- **One body: anchored to the world.** A `Joint3D` with only one body passes an empty
+  body B and local frame B in world space. For the slider and the 6DOF weld the server
+  then gives the joint its own shapeless static Box3D body at the origin, so the body
+  is held to the world where the node is (the scaffold's base welds, the car rail).
+  The anchor is destroyed with the joint. Pin and hinge still need two bodies.
+- **The weld is checked again on every change.** Godot makes a 6DOF joint first and
+  sends its parameters and flags afterwards, so the server starts from the node's
+  defaults (locked) and builds or destroys the weld whenever the set-up starts or
+  stops being fully locked. Parameters with no meaning for a weld (softness,
+  restitution, damping, ERP, the motor and spring values while their flags are off)
+  are stored and change nothing.
+- **Break thresholds (W2).** By the joint's RID, on `PhysicsServer3D`:
+
+  | Call | What it does |
+  |---|---|
+  | `joint_set_break_force(joint, newtons)`, `joint_get_break_force(joint)` | The force at which the joint breaks. 0 or less (the default) or infinite means never. |
+  | `joint_set_break_torque(joint, newton_metres)`, `joint_get_break_torque(joint)` | The same for the torque. |
+  | `joint_is_broken(joint)` | Whether the joint has broken. |
+  | `joint_get_break_step(joint)` | The `space_get_step_count()` value of the step that broke it; 0 while intact. |
+  | `space_get_broken_joints(space)` | The joints broken by the space's most recent step, in RID order (creation order). |
+
+  The values belong to the RID: they may be set before the node has made its joint,
+  and they survive Godot re-making it (a node's paths or bodies changing). Box3D
+  measures each awake joint's constraint force and torque in every sub-step of a step
+  and reports the joints that reach a threshold; right after that step, before any
+  callback or signal runs, the space destroys those joints in RID order (waking their
+  bodies) and records them. So a joint breaks on the step whose load reaches its
+  threshold (the reaction can lag the load by one step) and never before, on the same
+  step with any worker count, and its bodies move apart from the next step. A broken
+  joint stays broken for the life of its RID; re-making it does not mend it (a new
+  joint node does). Setting a threshold does not wake a sleeping joint: Box3D checks
+  awake joints only, so a resting scaffold is checked again when something wakes it.
+  Like other events, the list of a step is readable until the space's next step; after
+  `space_step_ticks(space, n > 1)` read `joint_get_break_step()` instead. Tests:
+  `joint_break_test.gd` (A2), `weld_joint_test.gd` (A1), `weld_unsupported_test.gd`.
+- **Slider motor (W3).** By the joint's RID, on `PhysicsServer3D`:
+
+  | Call | What it does |
+  |---|---|
+  | `slider_joint_set_motor_enabled(joint, enabled)`, `slider_joint_is_motor_enabled(joint)` | Switches the motor. |
+  | `slider_joint_set_motor_target_velocity(joint, velocity)`, `..._get_...` | The target speed in m/s of body B relative to body A along the slide axis (the joint's X). |
+  | `slider_joint_set_motor_max_force(joint, newtons)`, `..._get_...` | The most force the motor uses (0 by default: a motor with no force does nothing). |
+
+  Like the thresholds, the values belong to the RID and wake the joint's bodies when
+  changed on a live joint. **Sign:** Box3D's prismatic motor drives body B relative to
+  body A; with one body, body B is the world, so a positive target moves the body
+  along the joint's **-X**, exactly as a `Box3DSliderJoint` node with only `body_a`
+  does (checked side by side in `slider_motor_test.gd`, which also lifts 50 kg at
+  2 m/s within 0.01 m/s).
+
+  **Why an API call on the `SliderJoint3D`'s RID, not a 6DOF linear motor on one free
+  axis (W3):** Godot's `SliderJoint3D` has no motor parameter, but the rail it carries
+  (a slide axis plus linear limits) is exactly Box3D's prismatic joint, so the motor
+  is the only missing piece; the authoring component that sets break thresholds
+  (WP-1030) sets it the same way. The 6DOF route would turn W1's rule ("fully locked
+  is a weld, anything else is an error") into a second, partial 6DOF mapping (one free
+  linear axis with its limits, a motor and its sign, frames turned to put that axis on
+  Box3D's X), which is WP-1027's job ("the `Generic6DOFJoint3D` set-ups beyond the
+  fully locked weld"). What it costs: a motorised scene needs our server API, so under
+  another physics engine its slider has no motor.
 
 ## Height maps: one hidden static body per attachment
 
@@ -314,13 +421,14 @@ These server methods report an error or do nothing:
 | Area | Methods | Behaviour |
 |---|---|---|
 | Cone-twist joint | `_joint_make_cone_twist`, `_cone_twist_joint_set_param` / `_get_param` | make: `ERR_FAIL_MSG` ("ConeTwistJoint3D is not supported"); params: no-op, get returns 0 |
-| 6DOF joint | `_joint_make_generic_6dof`, `_generic_6dof_joint_set_param` / `_get_param` / `_set_flag` / `_get_flag` | make: `ERR_FAIL_MSG` ("Generic6DOFJoint3D is not supported"); the rest: no-op, gets return 0 or false |
+| 6DOF joint, not fully locked | `_joint_make_generic_6dof` and its parameters and flags | no Box3D joint, one `ERR_PRINT` per make ("this Generic6DOFJoint3D set-up is not supported yet ... WP-1027"); values are stored and read back. The fully locked set-up is a weld ([Joints](#joints-wp-1029)). |
 | Soft bodies | `_soft_body_create` and every `_soft_body_*` | create: `ERR_FAIL_V_MSG(RID())` ("SoftBody3D is not supported"); the rest: no-op, gets return defaults |
 | Custom shapes | `_custom_shape_create` | `ERR_FAIL_V_MSG(RID())` ("custom shapes are not supported") |
 | Debug contacts | `_space_set_debug_contacts`, `_space_get_contacts`, `_space_get_contact_count` | no-op; empty array and 0 |
 | Editor picking | `_body_set_ray_pickable`, `_area_set_ray_pickable` | no-op |
 | No Box3D equivalent | `_shape_set_margin` / `_get_margin`, `_shape_set_custom_solver_bias` / `_get_custom_solver_bias`, `_body_set_user_flags` / `_get_user_flags`, `_body_set_contacts_reported_depth_threshold` / `_get` , `_joint_set_solver_priority` / `_get` | no-op; gets return 0 |
-| Joint parameters | `HingeJoint3D` `BIAS`, `LIMIT_BIAS`, `LIMIT_SOFTNESS`, `LIMIT_RELAXATION`; `PinJoint3D` `IMPULSE_CLAMP`; most `SliderJoint3D` per-axis parameters | ignored with `WARN_PRINT_ONCE` |
+| Joint parameters | `HingeJoint3D` `BIAS`, `LIMIT_BIAS`, `LIMIT_SOFTNESS`, `LIMIT_RELAXATION`; `PinJoint3D` `IMPULSE_CLAMP`; every `SliderJoint3D` parameter but the two linear limits | ignored with `WARN_PRINT_ONCE` |
+| One-body pin and hinge | `_joint_make_pin`, `_joint_make_hinge(_simple)` with an empty body B | pin: no joint until both bodies are set; hinge: `ERR_FAIL_NULL` (slider and 6DOF weld support one body) |
 
 Other documented differences, from godot-box3d's `docs/behavior-differences.md`:
 `SeparationRayShape3D` works in queries and `body_test_motion` only; an
@@ -332,6 +440,8 @@ shapes must be convex; friction combines as `sqrt(a * b)` and restitution as
 
 [`../../server_tests/`](../../server_tests) is a headless Godot project with
 `physics/3d/physics_engine = "Box3D Physics"`. It holds godot-box3d's 35 tests
-plus `stock_nodes_test.gd`, the `heightmap_*_test.gd` files and the WP-1025 tests
-(see above). In the mbnb repo they run with
+plus `stock_nodes_test.gd`, the `heightmap_*_test.gd` files, the WP-1025 tests and
+the WP-1029 tests (`weld_joint_test.gd`, `weld_unsupported_test.gd`,
+`joint_break_test.gd`, `slider_motor_test.gd`, `space_free_in_step_test.gd`; see
+above). In the mbnb repo they run with
 `tools/dev/locked.py godot -- python3 native/tests/run_server_tests.py`.
